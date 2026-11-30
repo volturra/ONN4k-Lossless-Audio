@@ -1,7 +1,7 @@
 #!/system/bin/sh
 case "$0" in */*) _d=${0%/*} ;; *) _d=. ;; esac
 MODDIR=$(CDPATH='' cd -- "${_d:-/}" && pwd)
-_ONN_KEEP_ENV=0
+_ONN_INSTALLER_MODE=0
 . "$MODDIR/common/compat.sh"
 
 BOOT_POLL_TIMEOUT=$(cfg_val 60 "${BOOT_POLL_TIMEOUT:-}")
@@ -30,7 +30,7 @@ watch_sleep() {
 }
 
 watcher_should_continue() {
-	_mod_dir_active "$MODDIR" && mounted "$AUDIO_HAL"
+	_mod_dir_active "$MODDIR" && module_active
 }
 
 # Lightweight PID watcher: if vendor.audio-hal restarts mid-uptime (or Step 7 failed to reach BYPASS),
@@ -52,7 +52,7 @@ watch_audio_hal() {
 		atomic_write_text "$WATCHER_PID_FILE" "$_WATCHER_PID_ENTRY" || true
 	fi
 
-	while watcher_should_continue; do
+	while true; do
 		watch_sleep "$WATCHER_INTERVAL"
 		watcher_should_continue || break
 
@@ -138,7 +138,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
-if apply_main && [ "$DISABLE_WATCHER" != 1 ] && mounted "$AUDIO_HAL"; then
+if apply_main && [ "$DISABLE_WATCHER" != 1 ] && module_active; then
 	init_pid=""
 	if [ "${BYPASS_OK:-0}" = 1 ]; then
 		init_pid="${LAST_HAL_PID:-}"
