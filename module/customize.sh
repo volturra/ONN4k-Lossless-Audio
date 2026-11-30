@@ -1,7 +1,18 @@
+_ONN_KEEP_ENV=1
+MODDIR="$MODPATH"
 . "$MODPATH/common/compat.sh"
 
 ui_print "- onn 4K Pro Lossless Audio Passthrough"
 ui_print "- TrueHD/Atmos + DTS-HD MA/DTS:X"
+
+# Prevent dual service.sh boot races with the upstream TrueHD-only module
+# (check both active modules/ and staged modules_update/).
+if upstream_conflict_active 1; then
+	ui_print "! Conflicting module detected: $UPSTREAM_MOD_ID is installed and enabled."
+	ui_print "! Disable or remove it in Magisk first to avoid boot races, then retry."
+	abort "! Not installed: conflicting module active. Nothing was changed."
+fi
+
 ui_print "- Checking device and firmware"
 
 if ! compat_check; then
@@ -9,7 +20,10 @@ if ! compat_check; then
 	abort "! Not installed: this build is not supported. Nothing was changed."
 fi
 
-ui_print "- Supported: $(getprop ro.product.device), kernel $(uname -r)"
+# Clear any previous failed-boot lockout or stale pending flag when installing/upgrading.
+rm -f "$FAILED_FP_FILE" "$PENDING"
+
+ui_print "- Supported: $(getprop ro.product.device 2>/dev/null || true), kernel $(uname -r)"
 ui_print "- Nothing is written to system partitions. Changes are made"
 ui_print "  in memory after each boot."
 ui_print "- After the reboot, lossless passthrough is enabled"
