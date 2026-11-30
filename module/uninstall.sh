@@ -17,7 +17,7 @@ if [ ! -f "$MODDIR/common/compat.sh" ] || [ ! -f "$MODDIR/common/constants.sh" ]
 	elif [ -x /usr/bin/id ]; then
 		_uid=$(/usr/bin/id -u 2>/dev/null || echo 0)
 	else
-		_uid=$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' /proc/self/status 2>/dev/null | head -n 1)
+		_uid=$(sed -n 's/^Uid:[[:space:]]*[0-9]*[[:space:]]*\([0-9]*\).*/\1/p' /proc/self/status 2>/dev/null | head -n 1)
 	fi
 	case "$_uid" in
 	"" | 0 | *[!0-9]*) _nonroot=0 ;;
@@ -37,7 +37,7 @@ if [ ! -f "$MODDIR/common/compat.sh" ] || [ ! -f "$MODDIR/common/constants.sh" ]
 	exit 0
 fi
 
-_ONN_KEEP_ENV=0
+_ONN_INSTALLER_MODE=0
 . "$MODDIR/common/compat.sh"
 
 UNINSTALL_BOOT_WAIT=$(cfg_val 300 "${UNINSTALL_BOOT_WAIT:-}")

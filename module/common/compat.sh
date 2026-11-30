@@ -1,20 +1,23 @@
 # Shared runtime helpers for customize.sh, service.sh, action.sh, uninstall.sh and apply.sh.
 #
-# The patched HAL binary and t9015rate.ko are built for one exact firmware.
+# t9015rate.ko targets one exact kernel ABI; HAL, libamladecs.so, and T9015 .data offsets
+# are validated and adapted dynamically on-device by bin/elf_patcher.
 
 _COMPAT_BASE=${MODDIR:-${MODPATH:-}}
 . "$_COMPAT_BASE/common/constants.sh"
 
 # Allow path/timing overrides ONLY in non-root host unit tests (strict positive non-zero UID).
-# In production (uid 0 on Android), lock PATH (preserving verified MAGISKTMP) and umask
-# for standalone scripts while leaving customize.sh's caller installer environment intact.
+# In production (uid 0 on Android), standalone scripts lock PATH (preserving verified MAGISKTMP)
+# and umask, and execute elf_patcher in PID 1's mount namespace. When _ONN_INSTALLER_MODE=1
+# (set only by customize.sh), preserve the installer's PATH/umask and invoke elf_patcher in
+# the installer's mount namespace (where $MODPATH may live on a private modules_update image).
 _read_current_uid() {
 	if [ -x /system/bin/id ]; then
 		/system/bin/id -u 2>/dev/null || echo 0
 	elif [ -x /usr/bin/id ]; then
 		/usr/bin/id -u 2>/dev/null || echo 0
 	else
-		sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' /proc/self/status 2>/dev/null | head -n 1
+		sed -n 's/^Uid:[[:space:]]*[0-9]*[[:space:]]*\([0-9]*\).*/\1/p' /proc/self/status 2>/dev/null | head -n 1
 	fi
 }
 
@@ -80,8 +83,8 @@ _detect_magisk_tmp() {
 _ONN_UID=$(_read_current_uid)
 _ONN_TEST_MODE=0
 _MAGISK_TMP=""
-_ONN_KEEP_ENV_SAVED=${_ONN_KEEP_ENV:-0}
-unset _ONN_KEEP_ENV
+_ONN_INSTALLER_MODE_SAVED=${_ONN_INSTALLER_MODE:-0}
+unset _ONN_INSTALLER_MODE
 
 case "$_ONN_UID" in
 "" | 0 | *[!0-9]*) _ONN_IS_NONROOT=0 ;;
@@ -92,7 +95,7 @@ if [ "$_ONN_IS_NONROOT" = "1" ] && [ "${ONN_LOSSLESS_TEST_MODE:-0}" = "1" ]; the
 	_ONN_TEST_MODE=1
 else
 	_MAGISK_TMP=$(_detect_magisk_tmp || true)
-	if [ "$_ONN_KEEP_ENV_SAVED" != "1" ]; then
+	if [ "$_ONN_INSTALLER_MODE_SAVED" != "1" ]; then
 		PATH="${_MAGISK_TMP:+$_MAGISK_TMP:}/system/bin:/vendor/bin:/sbin:/debug_ramdisk:/data/adb/ksu/bin:/data/adb/ap/bin:/data/adb/magisk"
 		export PATH
 		umask 022
@@ -119,6 +122,7 @@ DTS_LIB=$(cfg_val "$DEFAULT_DTS_LIB" "${DTS_LIB:-}")
 POLICY=$(cfg_val "$DEFAULT_POLICY" "${POLICY:-}")
 AML_CONFIG=$(cfg_val "$DEFAULT_AML_CONFIG" "${AML_CONFIG:-}")
 TVSETTINGS_APK=$(cfg_val "$DEFAULT_TVSETTINGS_APK" "${TVSETTINGS_APK:-}")
+ELF_PATCHER=$(cfg_val "$_COMPAT_BASE/bin/elf_patcher" "${ELF_PATCHER:-}")
 
 LOG=$STATE/apply.log
 PENDING=$STATE/apply.pending
@@ -128,12 +132,25 @@ ORIG_PROPS_FILE=$STATE/orig_props
 FAILED_FP_FILE=$STATE/failed_fingerprint
 WATCHER_PID_FILE=$STATE/watcher.pid
 
+# Normalized return codes for patch_and_stage_elf() (distinct from elf_patcher EXIT_USAGE=2).
+PATCH_RC_OK=0
+PATCH_RC_INCOMPAT=1
+PATCH_RC_STAGE_ERR=2
+PATCH_RC_ALREADY_PATCHED=3
+PATCH_RC_NO_TRUEHD=4
+_ELF_EXIT_WRITE_ERR=5
+
 COMPAT_REASON=""
-HAL_VARIANT=""
-_HAL_VARIANT_CACHED=0
-_COMPAT_CACHED=0
-_COMPAT_RC=1
+PATCH_ERR=""
+_COMPAT_L1_RC=""
+_COMPAT_L1_REASON=""
+_COMPAT_L2_RC=""
+_COMPAT_L2_REASON=""
 _APPLY_LOCK_HELD=0
+
+is_exec_file() {
+	[ -n "${1:-}" ] && [ ! -L "$1" ] && [ -f "$1" ] && [ -x "$1" ]
+}
 
 # Ordered root-manager tool lookup (preferring the active manager when env vars indicate it).
 find_manager_tool() {
@@ -294,16 +311,69 @@ stage_file() {
 	return 1
 }
 
+run_elf_patcher() {
+	# In installer mode (customize.sh), $MODPATH/bin/elf_patcher may reside in a private
+	# mount namespace (e.g. KSU/APatch modules_update.img) invisible to PID 1.
+	if [ "$_ONN_INSTALLER_MODE_SAVED" = "1" ]; then
+		"$ELF_PATCHER" "$@"
+		return $?
+	fi
+	in_root_mntns "$ELF_PATCHER" "$@"
+}
+
+patcher_exec_error_reason() {
+	printf 'ELF patcher failed to execute (exit %s)\n' "$1"
+}
+
+hal_patcher_error_reason() {
+	local rc="$1"
+	if [ "$rc" -ge 126 ]; then
+		patcher_exec_error_reason "$rc"
+	elif [ "$rc" -eq "$PATCH_RC_NO_TRUEHD" ]; then
+		printf '%s\n' "audio HAL has no TrueHD passthrough switch"
+	else
+		printf '%s\n' "audio HAL is not compatible with on-device patcher"
+	fi
+}
+
+# Run elf_patcher <subcmd> <src> <dst.tmp.$$> (in PID 1's mount namespace outside installer mode)
+# and stage into <dst>. Returns PATCH_RC_* (0/1/2/3/4) or >=126 on exec failure.
+patch_and_stage_elf() {
+	local subcmd="$1" src="$2" dst="$3" mode="$4" ctx="$5" tmp="$3.tmp.$$" rc=0
+	PATCH_ERR=""
+	rm -f "$tmp"
+	PATCH_ERR=$(run_elf_patcher "$subcmd" "$src" "$tmp" 2>&1) || rc=$?
+	if [ "$rc" -ne 0 ]; then
+		rm -f "$tmp"
+		if [ "$rc" -eq "$_ELF_EXIT_WRITE_ERR" ]; then
+			return "$PATCH_RC_STAGE_ERR"
+		fi
+		if [ "$rc" -eq "$PATCH_RC_ALREADY_PATCHED" ] || [ "$rc" -eq "$PATCH_RC_NO_TRUEHD" ] || [ "$rc" -ge 126 ]; then
+			return "$rc"
+		fi
+		return "$PATCH_RC_INCOMPAT"
+	fi
+	if ! finalize_staged_file "$tmp" "$dst" "$mode" "$ctx"; then
+		return "$PATCH_RC_STAGE_ERR"
+	fi
+	return "$PATCH_RC_OK"
+}
+
 # DroidAudio service: call 21 = setDigitalAudioMode, call 22 = getDigitalAudioMode
 # Modes: 0 PCM, 1 Auto, 2 Manual, 3 Passthrough, 4 Always
 DROIDAUDIO=vendor.amlogic.hardware.droidaudio.IDroidAudio/default
 
+# Canonical 8-byte-aligned 64-bit AArch64 kernel VA (>= 0xffff800000000000, 16 hex digits).
 is_nonzero_hex_addr() {
+	[ "${#1}" -eq 18 ] || return 1
 	case "$1" in
-	0x*[!0-9a-fA-F]*) return 1 ;;
-	0x*[1-9a-fA-F]*) return 0 ;;
+	0[xX][fF][fF][fF][fF][89a-fA-F]*[08]) ;;
 	*) return 1 ;;
 	esac
+	case "${1#??}" in
+	*[!0-9a-fA-F]*) return 1 ;;
+	esac
+	return 0
 }
 
 is_valid_pid() {
@@ -315,6 +385,10 @@ is_valid_pid() {
 
 t9015_helper_loaded() {
 	grep -q '^t9015rate ' "$PROC_ROOT/modules" 2>/dev/null
+}
+
+module_active() {
+	t9015_helper_loaded || mounted "$AUDIO_HAL"
 }
 
 t9015_data_base() {
@@ -662,67 +736,78 @@ settings_overlay_compatible() {
 	[ -f "$TVSETTINGS_APK" ] && [ "$(file_sha256 "$TVSETTINGS_APK")" = "$TVSETTINGS_SHA256" ]
 }
 
-# Resolves HAL_VARIANT to ca or us for a known audio HAL build (stock or already patched).
-# Cached in-process (call directly without $(...) so the cache persists across calls).
-resolve_hal_variant() {
-	if [ "$_HAL_VARIANT_CACHED" = 1 ]; then
-		[ -n "$HAL_VARIANT" ]
-		return $?
-	fi
-	HAL_VARIANT=""
-	case "$(file_sha256 "$AUDIO_HAL")" in
-	"$HAL_STOCK_CA" | "$HAL_PATCHED_CA" | "$HAL_OLD_CA") HAL_VARIANT=ca ;;
-	"$HAL_STOCK_US" | "$HAL_PATCHED_US" | "$HAL_OLD_US") HAL_VARIANT=us ;;
-	esac
-	_HAL_VARIANT_CACHED=1
-	[ -n "$HAL_VARIANT" ]
+_platform_supported() {
+	local pair="$1" line
+	for line in $SUPPORTED_PLATFORMS; do
+		[ "$line" = "$pair" ] && return 0
+	done
+	return 1
 }
 
+# compat_check [skip_hal]: 0 (default) runs full read-only check including check-hal;
+# 1 skips check-hal when the caller (service.sh / apply.sh) validates+patches HAL in one pass.
 compat_check() {
-	local device kernel ko_sum line
-	if [ "$_COMPAT_CACHED" = 1 ]; then
-		return "$_COMPAT_RC"
+	local skip_hal="${1:-0}" device kernel out rc
+
+	if [ -z "$_COMPAT_L1_RC" ]; then
+		_COMPAT_L1_RC=1
+		device=$(getprop ro.product.device 2>/dev/null || true)
+		kernel=$(uname -r)
+
+		if [ -z "$BB" ] || [ ! -x "$BB" ]; then
+			_COMPAT_L1_REASON="busybox not found (Magisk/KernelSU/APatch)"
+		elif ! is_exec_file "$ELF_PATCHER"; then
+			_COMPAT_L1_REASON="ELF patcher binary not found or not executable"
+		elif ! _platform_supported "$device|$kernel"; then
+			_COMPAT_L1_REASON="unsupported build (device=$device kernel=$kernel)"
+		elif [ ! -f "$T9015_KO" ]; then
+			_COMPAT_L1_REASON="T9015 codec driver not found"
+		else
+			rc=0
+			out=$(run_elf_patcher find-t9015-offset "$T9015_KO" 2>&1) || rc=$?
+			if [ "$rc" -ge 126 ]; then
+				_COMPAT_L1_REASON=$(patcher_exec_error_reason "$rc")
+			elif [ "$rc" -ne 0 ] || case "$out" in 0x | 0x*[!0-9a-fA-F]*) true ;; 0x[0-9a-fA-F]*) false ;; *) true ;; esac; then
+				_COMPAT_L1_REASON="T9015 codec driver layout is not compatible"
+			elif [ ! -f "$AUDIO_HAL" ]; then
+				_COMPAT_L1_REASON="audio HAL not found"
+			elif ! grep -q '<surroundSound>' "$POLICY" 2>/dev/null; then
+				_COMPAT_L1_REASON="audio policy has no surround format list"
+			elif [ ! -f "$AML_CONFIG" ]; then
+				_COMPAT_L1_REASON="audio HAL config not found"
+			elif ! aml_config_has_passthrough "$AML_CONFIG" &&
+			     [ "$(file_sha256 "$AML_CONFIG")" != "$AML_CONFIG_STOCK_SHA256" ]; then
+				_COMPAT_L1_REASON="audio HAL config is not the stock file"
+			else
+				_COMPAT_L1_RC=0
+				_COMPAT_L1_REASON=""
+			fi
+		fi
 	fi
-	_COMPAT_CACHED=1
-	_COMPAT_RC=1
 
-	device=$(getprop ro.product.device 2>/dev/null || true)
-	kernel=$(uname -r)
-
-	if [ -z "$BB" ] || [ ! -x "$BB" ]; then
-		COMPAT_REASON="busybox not found (Magisk/KernelSU/APatch)"
+	if [ "$_COMPAT_L1_RC" -ne 0 ]; then
+		COMPAT_REASON="$_COMPAT_L1_REASON"
 		return 1
 	fi
-	[ -f "$T9015_KO" ] || { COMPAT_REASON="T9015 codec driver not found"; return 1; }
-	ko_sum=$(file_sha256 "$T9015_KO")
+	if [ "$skip_hal" = 1 ]; then
+		COMPAT_REASON=""
+		return 0
+	fi
 
-	for line in $SUPPORTED_BUILDS; do
-		if [ "$line" = "$device|$kernel|$ko_sum" ]; then
-			[ -f "$AUDIO_HAL" ] || { COMPAT_REASON="audio HAL not found"; return 1; }
-			resolve_hal_variant || { COMPAT_REASON="audio HAL is not a build this module has patched"; return 1; }
-			"$BB" grep -aFq "$TRUEHD_PROP" "$AUDIO_HAL" 2>/dev/null || {
-				COMPAT_REASON="audio HAL has no TrueHD passthrough switch"
-				return 1
-			}
-			grep -q '<surroundSound>' "$POLICY" 2>/dev/null || {
-				COMPAT_REASON="audio policy has no surround format list"
-				return 1
-			}
-			if [ ! -f "$AML_CONFIG" ]; then
-				COMPAT_REASON="audio HAL config not found"
-				return 1
-			fi
-			if ! aml_config_has_passthrough "$AML_CONFIG" &&
-			   [ "$(file_sha256 "$AML_CONFIG")" != "$AML_CONFIG_STOCK_SHA256" ]; then
-				COMPAT_REASON="audio HAL config is not the stock file"
-				return 1
-			fi
-			_COMPAT_RC=0
-			return 0
+	if [ -z "$_COMPAT_L2_RC" ]; then
+		rc=0
+		out=$(run_elf_patcher check-hal "$AUDIO_HAL" 2>&1) || rc=$?
+		if [ "$rc" -ne 0 ] || { [ "$out" != stock ] && [ "$out" != patched ]; }; then
+			_COMPAT_L2_RC=1
+			_COMPAT_L2_REASON=$(hal_patcher_error_reason "$rc")
+		else
+			_COMPAT_L2_RC=0
+			_COMPAT_L2_REASON=""
 		fi
-	done
-	COMPAT_REASON="unsupported build (device=$device kernel=$kernel)"
-	return 1
+	fi
+
+	COMPAT_REASON="$_COMPAT_L2_REASON"
+	return "$_COMPAT_L2_RC"
 }
 
 compat_runtime() {
