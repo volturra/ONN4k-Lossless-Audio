@@ -209,28 +209,7 @@ DTS_HD_ATTRS='samplingRates="44100 48000 88200 96000 192000" channelMasks="AUDIO
 DTS_HD_PROFILE="<profile name=\"dtshd raw\" format=\"AUDIO_FORMAT_DTS_HD\" $DTS_HD_ATTRS />"
 
 validate_policy() {
-	cat_effective "$1" | run_awk '
-		/<surroundSound>/ { in_ss = 1 }
-		in_ss && /AUDIO_FORMAT_DOLBY_TRUEHD/ { ss_thd = 1 }
-		in_ss && /AUDIO_FORMAT_DTS_HD/ { ss_dts = 1 }
-		in_ss && /<\/surroundSound>/ { in_ss = 0 }
-
-		/name="compress offload"/ && !/\/>/ { in_co = 1 }
-		in_co && /AUDIO_FORMAT_DTS_HD/ { co_ok = 1 }
-		in_co && (/<\/mixPort>/ || /<\/mixPorts>/) { in_co = 0 }
-
-		/name="ms12 direct"/ && !/\/>/ { in_ms = 1 }
-		in_ms && /AUDIO_FORMAT_DTS_HD/ { ms_ok = 1 }
-		in_ms && (/<\/mixPort>/ || /<\/mixPorts>/) { in_ms = 0 }
-
-		/tagName="HDMI Out"/ && /role="sink"/ && !/\/>/ { in_hdmi = 1 }
-		in_hdmi && /AUDIO_FORMAT_DTS_HD/ { hdmi_ok = 1 }
-		in_hdmi && (/<\/devicePort>/ || /<\/devicePorts>/) { in_hdmi = 0 }
-
-		/<\/audioPolicyConfiguration>/ { has_end = 1 }
-
-		END { exit !(ss_thd && ss_dts && co_ok && ms_ok && hdmi_ok && has_end) }
-	' 2>/dev/null
+	cat_effective "$1" | run_awk "$POLICY_VALIDATE_AWK" 2>/dev/null
 }
 
 make_policy() {

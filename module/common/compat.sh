@@ -114,7 +114,7 @@ SYS_BIN=$(cfg_val /system/bin "${SYS_BIN:-}")
 PROC_ROOT=$(cfg_val /proc "${PROC_ROOT:-}")
 SYS_ROOT=$(cfg_val /sys "${SYS_ROOT:-}")
 ADB_ROOT=$(cfg_val /data/adb "${ADB_ROOT:-}")
-STATE=$(cfg_val "$ADB_ROOT/onn_lossless" "${STATE:-}")
+STATE=$(cfg_val "$ADB_ROOT/$STATE_SUBDIR" "${STATE:-}")
 T9015_KO=$(cfg_val "$DEFAULT_T9015_KO" "${T9015_KO:-}")
 AUDIO_HAL=$(cfg_val "$DEFAULT_AUDIO_HAL" "${AUDIO_HAL:-}")
 AMLADECS=$(cfg_val "$DEFAULT_AMLADECS" "${AMLADECS:-}")
@@ -359,9 +359,8 @@ patch_and_stage_elf() {
 	return "$PATCH_RC_OK"
 }
 
-# DroidAudio service: call 21 = setDigitalAudioMode, call 22 = getDigitalAudioMode
+# DroidAudio service ($DROIDAUDIO from constants.sh): call 21 = setDigitalAudioMode, call 22 = getDigitalAudioMode
 # Modes: 0 PCM, 1 Auto, 2 Manual, 3 Passthrough, 4 Always
-DROIDAUDIO=vendor.amlogic.hardware.droidaudio.IDroidAudio/default
 
 # Canonical 8-byte-aligned 64-bit AArch64 kernel VA (>= 0xffff800000000000, 16 hex digits).
 is_nonzero_hex_addr() {
@@ -439,8 +438,8 @@ digital_mode_get() {
 	local hex
 	# Anchor immediately after Parcel( (with optional hex-dump offset 0x00000000:) so a non-zero
 	# Binder exception status word can never match a trailing 00000000 payload word.
-	hex=$({ "$SYS_BIN/service" call "$DROIDAUDIO" 22 2>/dev/null | tr '\r\n' '  '; printf '\n'; } |
-		sed -n 's/.*Parcel( *\(0x00000000: *\)\{0,1\}00000000 \([0-9a-fA-F]\{8\}\)[^0-9a-fA-F].*/\2/p')
+	hex=$({ "$SYS_BIN/service" call "$DROIDAUDIO" "$DROIDAUDIO_CALL_GET" 2>/dev/null | tr '\r\n' '  '; printf '\n'; } |
+		sed -n "$DROIDAUDIO_PARCEL_SED")
 	case "$hex" in
 	[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
 		printf '%d\n' "$((0x$hex))"
@@ -453,7 +452,7 @@ digital_mode_get() {
 }
 
 digital_mode_set() {
-	"$SYS_BIN/service" call "$DROIDAUDIO" 21 i32 "$1" s16 "" >/dev/null 2>&1 &&
+	"$SYS_BIN/service" call "$DROIDAUDIO" "$DROIDAUDIO_CALL_SET" i32 "$1" s16 "" >/dev/null 2>&1 &&
 		[ "$(digital_mode_get 2>/dev/null || true)" = "$1" ]
 }
 
@@ -473,7 +472,7 @@ audio_flinger_ready() {
 
 hal_mode() {
 	"$SYS_BIN/dumpsys" media.audio_flinger 2>/dev/null |
-		sed -n 's/.*digital_audio_mode *: *\([A-Z_][A-Z_]*\).*/\1/p' | head -n 1
+		sed -n "$HAL_MODE_SED" | head -n 1
 }
 
 # Ensure HAL reports BYPASS (DroidAudio mode 3). After vendor.audio-hal restarts, the HAL
