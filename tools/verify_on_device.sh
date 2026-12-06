@@ -533,7 +533,7 @@ platform_supported() {
 get_device_digital_mode() {
 	adb_remote_rc best 0 "/system/bin/service call $(sh_quote "$DROIDAUDIO") $DROIDAUDIO_CALL_GET" || return 1
 	[ "$REMOTE_RC" -eq 0 ] || return 1
-	_hex=$(printf '%s\n' "$REMOTE_OUT" | tr '\r\n' '  ' | { cat; printf '\n'; } |
+	_hex=$(printf '%s\n' "$REMOTE_OUT" | tr '\r\n\t' '   ' | { cat; printf '\n'; } |
 		sed -n "$DROIDAUDIO_PARCEL_SED")
 	case "$_hex" in
 	[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
@@ -1492,13 +1492,24 @@ run_recovery() {
 		_old_pid=$(service_pid vendor.audio-hal 2>/dev/null || true)
 		stop vendor.audio-hal
 		_i=0
+		_stopped_or_bounced=0
 		while [ "$_i" -lt 10 ]; do
-			[ "$(getprop init.svc.vendor.audio-hal)" = "stopped" ] && break
+			if [ "$(getprop init.svc.vendor.audio-hal)" = "stopped" ]; then
+				_stopped_or_bounced=1
+				break
+			fi
+			if [ -n "$_old_pid" ]; then
+				_cur_pid=$(service_pid vendor.audio-hal 2>/dev/null || true)
+				if [ -n "$_cur_pid" ] && [ "$_cur_pid" != "$_old_pid" ]; then
+					_stopped_or_bounced=1
+					break
+				fi
+			fi
 			sleep 1
 			_i=$((_i + 1))
 		done
-		[ "$(getprop init.svc.vendor.audio-hal)" = "stopped" ] || { echo STOP_TIMEOUT; exit 1; }
-		start vendor.audio-hal
+		[ "$_stopped_or_bounced" = 1 ] || { echo STOP_TIMEOUT; exit 1; }
+		[ "$(getprop init.svc.vendor.audio-hal)" = "running" ] || start vendor.audio-hal
 		_i=0
 		while [ "$_i" -lt 15 ]; do
 			if [ "$(getprop init.svc.vendor.audio-hal)" = "running" ] &&

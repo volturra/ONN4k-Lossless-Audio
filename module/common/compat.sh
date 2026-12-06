@@ -438,7 +438,7 @@ digital_mode_get() {
 	local hex
 	# Anchor immediately after Parcel( (with optional hex-dump offset 0x00000000:) so a non-zero
 	# Binder exception status word can never match a trailing 00000000 payload word.
-	hex=$({ "$SYS_BIN/service" call "$DROIDAUDIO" "$DROIDAUDIO_CALL_GET" 2>/dev/null | tr '\r\n' '  '; printf '\n'; } |
+	hex=$({ "$SYS_BIN/service" call "$DROIDAUDIO" "$DROIDAUDIO_CALL_GET" 2>/dev/null | tr '\r\n\t' '   '; printf '\n'; } |
 		sed -n "$DROIDAUDIO_PARCEL_SED")
 	case "$hex" in
 	[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])

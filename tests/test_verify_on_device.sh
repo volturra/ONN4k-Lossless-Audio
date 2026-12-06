@@ -234,7 +234,7 @@ make_mock_device() {
 		dumpsys media.audio_flinger 2>/dev/null | sed -n "$HAL_MODE_SED" | head -n 1
 	}
 	digital_mode_get() {
-		_hex=$({ service call "$DROIDAUDIO" "$DROIDAUDIO_CALL_GET" 2>/dev/null | tr '\r\n' '  '; printf '\n'; } |
+		_hex=$({ service call "$DROIDAUDIO" "$DROIDAUDIO_CALL_GET" 2>/dev/null | tr '\r\n\t' '   '; printf '\n'; } |
 			sed -n "$DROIDAUDIO_PARCEL_SED")
 		case "$_hex" in
 		[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
@@ -432,7 +432,7 @@ make_mock_device() {
 	fi
 	if [ "$1" = "call" ] && [ "$3" = "22" ]; then
 		_m=$(cat "$MOCK_DEV/mode.state")
-		printf "Result: Parcel(00000000 %08x '........')\n" "$_m"
+		printf "Result: Parcel(\t00000000 %08x '........')\n" "$_m"
 		exit 0
 	fi
 	if [ "$1" = "call" ] && [ "$3" = "21" ] && [ "$4" = "i32" ]; then

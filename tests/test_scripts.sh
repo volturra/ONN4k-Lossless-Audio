@@ -295,6 +295,8 @@ make_mock_bins() {
 		m=$(cat "$MOCK_DIR/mode.state")
 		if [ "${MOCK_MULTILINE_PARCEL:-0}" = 1 ]; then
 			printf "Result: Parcel(\n  0x00000000: 00000000 %08x '........')\n" "$m"
+		elif [ "${MOCK_TAB_PARCEL:-0}" = 1 ]; then
+			printf "Result: Parcel(\t00000000 %08x   '........')\n" "$m"
 		else
 			printf "Result: Parcel(00000000 %08x   '........')\n" "$m"
 		fi
@@ -602,6 +604,7 @@ test_digital_mode_parcel_parsing() {
 
 	printf '3\n' > "$d/mode.state"
 	assert_eq "$(env_run "$d" sh -c '. "$MODDIR/common/compat.sh"; digital_mode_get')" "3" "single-line parcel"
+	assert_eq "$(env_run "$d" MOCK_TAB_PARCEL=1 sh -c '. "$MODDIR/common/compat.sh"; digital_mode_get')" "3" "tab parcel"
 	assert_eq "$(env_run "$d" MOCK_MULTILINE_PARCEL=1 sh -c '. "$MODDIR/common/compat.sh"; digital_mode_get')" "3" "multi-line parcel"
 	assert_cmd_fails env_run "$d" MOCK_PARCEL_ERROR=1 sh -c '. "$MODDIR/common/compat.sh"; digital_mode_get >/dev/null 2>&1'
 }

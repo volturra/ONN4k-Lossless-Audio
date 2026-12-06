@@ -31,7 +31,7 @@ MANAGER_BIN_DIRS="/data/adb/magisk /data/adb/ksu/bin /data/adb/ap/bin"
 DROIDAUDIO=vendor.amlogic.hardware.droidaudio.IDroidAudio/default
 DROIDAUDIO_CALL_SET=21
 DROIDAUDIO_CALL_GET=22
-DROIDAUDIO_PARCEL_SED='s/.*Parcel( *\(0x00000000: *\)\{0,1\}00000000 \([0-9a-fA-F]\{8\}\)[^0-9a-fA-F].*/\2/p'
+DROIDAUDIO_PARCEL_SED='s/.*Parcel([[:space:]]*\(0x00000000:[[:space:]]*\)\{0,1\}00000000[[:space:]][[:space:]]*\([0-9a-fA-F]\{8\}\)[^0-9a-fA-F].*/\2/p'
 HAL_MODE_SED='s/.*digital_audio_mode *: *\([A-Z_][A-Z_]*\).*/\1/p'
 
 # Structural audio_policy_configuration.xml validator shared by apply.sh and tools/verify_on_device.sh.
