@@ -9,11 +9,13 @@
 
 #include "../src/dtshd/dtshd_passthrough.h"
 
-#define TEST_BURST_MAX      32768
+#define TEST_BURST_MAX      65536
+#define TEST_BURST_DEF      32768
 #define TEST_PERIOD_DEF     8192
+#define TEST_PERIOD_MAX     16384
 #define TEST_SUBTYPE_DEF    4
 #define TEST_IEC_HDR_SIZE   20
-#define TEST_MAX_PAYLOAD    (TEST_BURST_MAX - TEST_IEC_HDR_SIZE)
+#define TEST_MAX_PAYLOAD    (TEST_BURST_DEF - TEST_IEC_HDR_SIZE)
 #define TEST_LINK_48K       192000
 #define TEST_LINK_44K1      176400
 #define TEST_PCM_CH         2
@@ -47,7 +49,7 @@ static int g_cur_failed = 0;
 static const char *g_cur_test = "";
 
 struct test_ctx {
-    uint8_t out0[TEST_PERIOD_DEF + TEST_CANARY_LEN];
+    uint8_t out0[TEST_PERIOD_MAX + TEST_CANARY_LEN];
     uint8_t out2[TEST_BURST_MAX + TEST_CANARY_LEN];
     int consumed;
     int s0;
@@ -330,8 +332,18 @@ static void test_32k_and_oversized_period_44k1(void)
     be_to_s16le(exp_le, in, 1024);
     EXPECT_BURST(&g_ctx, in, 1024, 1024, TEST_LINK_48K, TEST_PERIOD_DEF, TEST_SUBTYPE_DEF, 1024, exp_le);
 
-    /* 44.1 kHz, 1024 samples: period=16384 > 8192 -> DEF_PERIOD while preserving 176400 Hz */
+    /* 44.1 kHz, 1024 samples: period=16384 (subtype=5, burst=65536), preserves 176400 Hz */
     build_core_16be(in, 1024, TEST_NBLKS_1024, TEST_SFREQ_44K1);
+    be_to_s16le(exp_le, in, 1024);
+    EXPECT_BURST(&g_ctx, in, 1024, 1024, TEST_LINK_44K1, 16384, 5, 1024, exp_le);
+
+    /* 48 kHz, 1024 samples: period=16384 (subtype=5, burst=65536), link=192000 Hz */
+    build_core_16be(in, 1024, TEST_NBLKS_1024, TEST_SFREQ_48K);
+    be_to_s16le(exp_le, in, 1024);
+    EXPECT_BURST(&g_ctx, in, 1024, 1024, TEST_LINK_48K, 16384, 5, 1024, exp_le);
+
+    /* 44.1 kHz, 2048 samples (nblks=63): period=32768 > 16384 -> DEF_PERIOD while preserving 176400 Hz */
+    build_core_16be(in, 1024, 63, TEST_SFREQ_44K1);
     be_to_s16le(exp_le, in, 1024);
     EXPECT_BURST(&g_ctx, in, 1024, 1024, TEST_LINK_44K1, TEST_PERIOD_DEF, TEST_SUBTYPE_DEF, 1024, exp_le);
 
@@ -407,7 +419,7 @@ static void test_16le_no_double_swap(void)
 
     EXPECT_BURST(&g_ctx,  in_be, 2012, 2012, TEST_LINK_44K1, TEST_PERIOD_DEF, TEST_SUBTYPE_DEF, 2012, in_le);
     EXPECT_BURST(&g_ctx2, in_le, 2012, 2012, TEST_LINK_44K1, TEST_PERIOD_DEF, TEST_SUBTYPE_DEF, 2012, in_le);
-    CHECK(memcmp(g_ctx.out2, g_ctx2.out2, TEST_BURST_MAX) == 0);
+    CHECK(memcmp(g_ctx.out2, g_ctx2.out2, TEST_BURST_DEF) == 0);
     CHECK(memcmp(g_ctx.out0, g_ctx2.out0, TEST_PERIOD_DEF) == 0);
 }
 
@@ -425,7 +437,7 @@ static void test_14be_and_14le(void)
 
     EXPECT_BURST(&g_ctx,  in_14be, sz14, 2048, TEST_LINK_44K1, TEST_PERIOD_DEF, TEST_SUBTYPE_DEF, 2048, in_14le);
     EXPECT_BURST(&g_ctx2, in_14le, sz14, 2048, TEST_LINK_44K1, TEST_PERIOD_DEF, TEST_SUBTYPE_DEF, 2048, in_14le);
-    CHECK(memcmp(g_ctx.out2, g_ctx2.out2, TEST_BURST_MAX) == 0);
+    CHECK(memcmp(g_ctx.out2, g_ctx2.out2, TEST_BURST_DEF) == 0);
 
     /* Non-multiple-of-7 raw_size (96 bytes -> ceil(96*4/7)*2 = 110 bytes) */
     uint8_t raw_small[96], small_14be[110], small_14le[110];
@@ -458,7 +470,7 @@ static void test_standalone_and_truncated_exss(void)
 
     EXPECT_BURST(&g_ctx,  ex_be, 2400, 2400, TEST_LINK_48K, TEST_PERIOD_DEF, TEST_SUBTYPE_DEF, 2400, ex_le);
     EXPECT_BURST(&g_ctx2, ex_le, 2400, 2400, TEST_LINK_48K, TEST_PERIOD_DEF, TEST_SUBTYPE_DEF, 2400, ex_le);
-    CHECK(memcmp(g_ctx.out2, g_ctx2.out2, TEST_BURST_MAX) == 0);
+    CHECK(memcmp(g_ctx.out2, g_ctx2.out2, TEST_BURST_DEF) == 0);
 
     /* Standalone ExSS(idx=0, 1000 B) + 6 B prefix of next ExSS(idx=1): consume_short_tail==0
      * must NOT swallow the 6 B prefix! */
@@ -737,7 +749,7 @@ static void test_null_negative_short_and_malformed_inputs(void)
     CHECK_INVALID(in, 256, &g_ctx.consumed, g_ctx.out0, &g_ctx.s0, g_ctx.fmt, g_ctx.out2, NULL);
 
     /* NULL `consumed` on valid input must succeed cleanly */
-    poison_outputs(g_ctx.out0, TEST_PERIOD_DEF, g_ctx.out2, TEST_BURST_MAX, g_ctx.fmt);
+    poison_outputs(g_ctx.out0, TEST_PERIOD_DEF, g_ctx.out2, TEST_BURST_DEF, g_ctx.fmt);
     CHECK(dca_decoder_process(in, 256, NULL, g_ctx.out0, &g_ctx.s0, g_ctx.fmt, g_ctx.out2, &g_ctx.s1) == 256);
     verify_iec_burst_at(g_ctx.out0, g_ctx.s0, g_ctx.out2, g_ctx.s1, g_ctx.fmt,
                         TEST_LINK_48K, TEST_PERIOD_DEF, TEST_SUBTYPE_DEF, 256, exp_le, __LINE__);
@@ -865,13 +877,13 @@ static void test_unaligned_in_and_out_buffers(void)
         be_to_s16le(exp_le, in_be, 256);
         memcpy(in_le, exp_le, 256);
 
-        poison_outputs(o0, TEST_PERIOD_DEF, o2, TEST_BURST_MAX, fmt);
+        poison_outputs(o0, TEST_PERIOD_DEF, o2, TEST_BURST_DEF, fmt);
         int ret = dca_decoder_process(in_be, 256, &consumed, o0, &s0, fmt, o2, &s1);
         CHECK(ret == 256 && consumed == 256);
         verify_iec_burst_at(o0, s0, o2, s1, fmt, TEST_LINK_48K, TEST_PERIOD_DEF,
                             TEST_SUBTYPE_DEF, 256, exp_le, __LINE__);
 
-        poison_outputs(o0, TEST_PERIOD_DEF, o2, TEST_BURST_MAX, fmt);
+        poison_outputs(o0, TEST_PERIOD_DEF, o2, TEST_BURST_DEF, fmt);
         ret = dca_decoder_process(in_le, 256, &consumed, o0, &s0, fmt, o2, &s1);
         CHECK(ret == 256 && consumed == 256);
         verify_iec_burst_at(o0, s0, o2, s1, fmt, TEST_LINK_48K, TEST_PERIOD_DEF,

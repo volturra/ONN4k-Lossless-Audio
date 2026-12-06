@@ -62,14 +62,14 @@ The kernel is the same on both, but the firmware builds differ, and so do their
 audio HALs (`audio.primary.amlogic.so`), so a single patched binary can't serve
 both.
 
-### HAL version check
+### Dynamic HAL & wrapper verification
 
-The module ships a patched HAL for each build and, at every boot, hashes the
-device's stock HAL (SHA-256) and picks the matching one. **If the hash matches
-neither known build, the module installs nothing and changes nothing** (it fails
-closed), so it can't break an unrecognised firmware. The `libamladecs.so`
-patches are likewise byte-verified before being applied and skipped on any
-mismatch.
+Instead of shipping pre-patched HAL binaries, v3.0 validates and patches your
+device's own `audio.primary.amlogic.so`, `libamladecs.so`, and T9015 `.data`
+offset in memory at boot using a static ARMv7 patcher (`module/bin/elf_patcher`).
+**If any expected byte pattern or offset fails validation, the module fails
+closed and changes nothing** (with automatic rollback on stability failure), so it
+won't break an unrecognised firmware or OTA update.
 
 | Unit | Firmware | Audio HAL (stock sha256) | Status |
 |---|---|---|---|
@@ -145,8 +145,9 @@ ABI — recovered by disassembly — and instead builds an **IEC 61937-5 type IV
 `F872 4E1F | Pc | Pd | 01 00 … FE FE | length | DTS data`. The burst timing is
 read from each frame's DTS core header: a 512-sample 48 kHz frame (what nearly
 every film uses) is padded to 32768 bytes on a 192 kHz × 8 ch link (`Pc=0x0411`);
-44.1 kHz streams run the link at 176.4 kHz instead, and 256-sample frames use a
-half-length burst. (v2.1 hardcoded the 48 kHz timing, so 44.1 kHz DTS was silent.)
+1024-sample frames use a 65536-byte burst (`Pc=0x0511`), 256-sample frames use a
+16384-byte burst (`Pc=0x0311`), and 44.1 kHz streams run the link at 176.4 kHz.
+(v2.1 hardcoded the 48 kHz timing, so 44.1 kHz DTS was silent.)
 
 **3. Tell the HAL it's a DTS-HD HBR stream (three patches to `libamladecs.so`).**
 The Amlogic decoder wrapper hard-codes the passthrough stream as plain DTS,
@@ -163,15 +164,16 @@ HDMI transmitter is told `CT_DTS_HD`, and the receiver locks to DTS-HD MA.
 ### Regenerating the pieces
 
 ```
-# audio.primary.amlogic.so (the HAL): 2 patches, step 1 above
-python3 patch_hal.py <stock-CA-HAL> <out>      # Canadian HAL
-python3 patch_hal_us.py <stock-US-HAL> <out>   # US HAL
-
-# libamladecs.so (decoder wrapper): 3 patches, step 3 above
-python3 src/dtshd/patch_amladecs.py <in> <out> # same patches the module makes at boot
+# static ARMv7 ELF patcher (patches audio.primary.amlogic.so & libamladecs.so on-device)
+sh src/patcher/build.sh                        # needs clang + lld + llvm-strip
 
 # replacement DTS decoder, step 2 above
 sh src/dtshd/build.sh --install                # needs clang + lld + llvm-strip/nm (or: make install-dtshd)
+
+# offline reference patchers (optional)
+python3 patch_hal.py <stock-CA-HAL> <out>      # Canadian HAL
+python3 patch_hal_us.py <stock-US-HAL> <out>   # US HAL
+python3 src/dtshd/patch_amladecs.py <in> <out> # same patches elf_patcher makes at boot
 ```
 
 Every script verifies the expected bytes at each patch site before writing, so
@@ -192,10 +194,12 @@ The module also enables hidden audio options that onn left in the firmware:
 
 - **DTS core-only tracks** (plain DTS 5.1, no HD extension) are sent as a DTS-HD
   burst by the replacement decoder; receivers show them as plain DTS. Checked at
-  48 kHz and 44.1 kHz in Just Player (ExoPlayer) and Kodi. DTS streams with
-  1024-sample frames (rare) still use the 48 kHz/512 timing — if a plain-DTS file
-  breaks up for you, please open an issue with the player name and the file's
-  MediaInfo.
+  48 kHz and 44.1 kHz in Just Player (ExoPlayer) and Kodi. 256-, 512-, and
+  1024-sample frames (48 kHz and 44.1 kHz, up to 64 KB bursts) all get per-frame
+  timing; only streams requiring bursts over 64 KB (e.g. 2048-sample) or
+  non-integer HBR rates (e.g. 32 kHz) fall back to 512-sample timing. If a
+  plain-DTS file breaks up for you, please open an issue with the player name
+  and the file's MediaInfo.
 - **"Dolby Atmos" instead of "Dolby TrueHD" on Samsung soundbars.** Over HDMI,
   TrueHD always travels inside a MAT container. Samsung bars (Q990 series) show any
   TrueHD Atmos stream as "Dolby Atmos", so this alone doesn't mean it was decoded.
@@ -212,8 +216,11 @@ The module also enables hidden audio options that onn left in the firmware:
   device doing bitstream passthrough — the HDMI link is carrying a raw encoded
   stream, so PCM system sounds can't be mixed in. They come back as soon as
   playback stops.
-- The module sets the HAL to Passthrough mode at boot, so the box behaves as
-  "passthrough" for every format your receiver supports.
+- By default, the module sets the HAL to Passthrough (`BYPASS`) mode at boot so
+  supported formats pass through directly. In v3.0, switching Android's sound
+  setting back to Automatic is preserved, and if `vendor.audio-hal` restarts
+  mid-uptime while Passthrough is selected, the watcher automatically recovers
+  `BYPASS` mode.
 
 ## Removing it
 
@@ -228,10 +235,11 @@ breaks.
 
 ## Source
 
-- `module/` — the Magisk module
-- `module/hal/` — the patched audio HALs (Canadian and US) and the replacement DTS decoder
-- `module/common/dtshd.sh` — boot-time patching/mounting of the DTS-HD pieces
-- `patch_hal.py`, `patch_hal_us.py` — reproduce the patched HALs from the stock binaries
+- `module/` — the Magisk / KernelSU / APatch module
+- `module/bin/elf_patcher` — static ARMv7 ELF patcher for the HAL, `libamladecs.so`, and T9015 offset
+- `module/hal/libHwAudio_dtshd.so` — replacement DTS decoder
+- `src/patcher/` — source and build script for `elf_patcher`
+- `tools/verify_on_device.sh` — preflight, postflash, and live recovery ADB verification script
 - `src/dtshd/` — replacement DTS decoder source, wrapper patcher, and reverse-engineering notes
 - `src/kernel/` — the 192 kHz kernel helper and how to build it
 - `src/overlay/` — the Settings overlay and its build script

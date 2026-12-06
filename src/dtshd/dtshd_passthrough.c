@@ -15,14 +15,15 @@
  *
  * Timing is derived from the DTS core header (ETSI TS 102 114):
  *   link rate   : 192000 (48k family) or 176400 (44.1k family)          -> fmt[0]
- *   period      : samples * link*4 / fs  (IEC61937-5 repetition period, 512..8192)
+ *   period      : samples * link*4 / fs  (IEC61937-5 repetition period, 512..16384)
  *   subtype     : log2(period / 512)                                     -> Pc high byte
  *   burst bytes : period * 4    carrier bytes : period
  * Pd is padded so (Pd & 0xf) == 8, as ffmpeg's spdif muxer does ("needed with some receivers").
  *
  * v16 hardening:
- *   - Strictly caps output bursts at BURST_MAX (32768 B) until libamladecs out_buf2 capacity is
- *     verified on-device, eliminating heap-overflow risk.
+ *   - Strictly caps output bursts at BURST_MAX (65536 B, matching libamladecs out_buf2 capacity of
+ *     0x10000 verified on-device), eliminating heap-overflow risk while supporting 1024-sample
+ *     subtype-5 bursts (65536 B).
  *   - Oversized AU core fallback (matching ffmpeg spdif_header_dts4): when core+ExSS exceeds
  *     burst - 20, packs the core alone inside a single burst while consuming the full AU so
  *     out_size1 == burst and out_size0 == period never desync.
@@ -37,7 +38,7 @@
 #include "dtshd_passthrough.h"
 
 #define DTSHD_VER              "v16"
-#define BURST_MAX              32768  /* strict 32 KB ceiling; out_buf2 > 32 KB is unverified */
+#define BURST_MAX              65536  /* strict 64 KB ceiling; matches libamladecs out_buf2 (0x10000) */
 #define BURST_PER_PERIOD       4      /* 4 bytes per IEC 60958 frame */
 #define HBR_IEC_FRAME_MULT     4      /* 8 HBR channels / 2 ch per IEC 60958 frame (768k/192k) */
 #define DTS_SAMPLES_PER_BLOCK  32     /* ETSI TS 102 114 s5.3.1: 32 PCM samples per block */
@@ -107,7 +108,7 @@ struct au_info {
     int copy_bytes;   /* exact bytes to copy from `in` (>= len; len+1 for word-aligned odd 16LE) */
     int consume;      /* total bytes consumed from `in` */
     int link;         /* HBR link rate (192000 or 176400) */
-    int period;       /* IEC 61937-5 repetition period (512..8192, power of 2) */
+    int period;       /* IEC 61937-5 repetition period (512..16384, power of 2) */
     int core_len;     /* core payload length (for oversized-AU core fallback) */
     int core_copy;    /* core copy bytes (for oversized-AU core fallback) */
     int has_core;     /* 1 if core_len/core_copy are valid */
@@ -590,7 +591,7 @@ int dca_decoder_process(const uint8_t *in, int in_size, int *consumed,
     int burst = period * BURST_PER_PERIOD;
     int subtype = __builtin_ctz((unsigned)period) - MIN_PERIOD_SHIFT; /* log2(period / 512) */
 
-    int max_payload = burst - IEC_DTSHD_HDR_SIZE;      /* even, <= BURST_MAX - 20 (32748) */
+    int max_payload = burst - IEC_DTSHD_HDR_SIZE;      /* even, <= BURST_MAX - 20 (65516) */
     int len = au.len;
     int copy_bytes = au.copy_bytes;
     int core_fallback = 0;
