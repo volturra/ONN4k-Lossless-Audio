@@ -171,7 +171,7 @@ python3 patch_hal_us.py <stock-US-HAL> <out>   # US HAL
 python3 src/dtshd/patch_amladecs.py <in> <out> # same patches the module makes at boot
 
 # replacement DTS decoder, step 2 above
-sh src/dtshd/build.sh                          # needs clang
+sh src/dtshd/build.sh --install                # needs clang + lld + llvm-strip/nm (or: make install-dtshd)
 ```
 
 Every script verifies the expected bytes at each patch site before writing, so

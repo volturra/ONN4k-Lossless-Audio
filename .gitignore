@@ -11,3 +11,4 @@ __pycache__/
 src/dtshd/*.so
 CLAUDE.md
 CLAUDE-*.md
+build/
