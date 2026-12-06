@@ -1,7 +1,7 @@
 #!/system/bin/sh
 case "$0" in */*) _d=${0%/*} ;; *) _d=. ;; esac
 MODDIR=$(CDPATH='' cd -- "${_d:-/}" && pwd)
-_ONN_KEEP_ENV=0
+_ONN_INSTALLER_MODE=0
 . "$MODDIR/common/compat.sh"
 
 yes_no() { if "$@"; then echo yes; else echo no; fi; }
@@ -13,9 +13,9 @@ if [ -f "$FAILED_FP_FILE" ]; then
 	echo
 fi
 
-# Auto-recover BYPASS only when apply is not in progress, HAL is mounted, DroidAudio is still
+# Auto-recover BYPASS only when apply is not in progress, module is active, DroidAudio is still
 # set to Passthrough (3), and HAL silently dropped back to AUTO (respects user PCM/Auto changes).
-if [ ! -f "$PENDING" ] && mounted "$AUDIO_HAL" &&
+if [ ! -f "$PENDING" ] && module_active &&
    [ "$(digital_mode_get 2>/dev/null || true)" = "3" ] &&
    [ "$(hal_mode)" != "BYPASS" ]; then
 	if ensure_bypass_mode; then

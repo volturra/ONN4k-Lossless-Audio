@@ -174,7 +174,8 @@ rollback() {
 	overlay_set disable || true
 }
 
-# action: "" (disable overlay only), "lockout" (disable overlay + record failed_fingerprint),
+# action: "" (disable overlay only),
+#         "lockout" (disable overlay + restore orig_mode once + record failed_fingerprint),
 #         "rollback" (full rollback + record failed_fingerprint).
 fail() {
 	local reason="$1" action="${2:-}"
@@ -183,6 +184,9 @@ fail() {
 		rollback
 	else
 		overlay_set disable || true
+		if [ "$action" = lockout ]; then
+			restore_orig_mode_once
+		fi
 	fi
 	if [ "$action" = rollback ] || [ "$action" = lockout ]; then
 		if [ -n "${BUILD_FP:-}" ]; then
@@ -205,28 +209,7 @@ DTS_HD_ATTRS='samplingRates="44100 48000 88200 96000 192000" channelMasks="AUDIO
 DTS_HD_PROFILE="<profile name=\"dtshd raw\" format=\"AUDIO_FORMAT_DTS_HD\" $DTS_HD_ATTRS />"
 
 validate_policy() {
-	cat_effective "$1" | run_awk '
-		/<surroundSound>/ { in_ss = 1 }
-		in_ss && /AUDIO_FORMAT_DOLBY_TRUEHD/ { ss_thd = 1 }
-		in_ss && /AUDIO_FORMAT_DTS_HD/ { ss_dts = 1 }
-		in_ss && /<\/surroundSound>/ { in_ss = 0 }
-
-		/name="compress offload"/ && !/\/>/ { in_co = 1 }
-		in_co && /AUDIO_FORMAT_DTS_HD/ { co_ok = 1 }
-		in_co && (/<\/mixPort>/ || /<\/mixPorts>/) { in_co = 0 }
-
-		/name="ms12 direct"/ && !/\/>/ { in_ms = 1 }
-		in_ms && /AUDIO_FORMAT_DTS_HD/ { ms_ok = 1 }
-		in_ms && (/<\/mixPort>/ || /<\/mixPorts>/) { in_ms = 0 }
-
-		/tagName="HDMI Out"/ && /role="sink"/ && !/\/>/ { in_hdmi = 1 }
-		in_hdmi && /AUDIO_FORMAT_DTS_HD/ { hdmi_ok = 1 }
-		in_hdmi && (/<\/devicePort>/ || /<\/devicePorts>/) { in_hdmi = 0 }
-
-		/<\/audioPolicyConfiguration>/ { has_end = 1 }
-
-		END { exit !(ss_thd && ss_dts && co_ok && ms_ok && hdmi_ok && has_end) }
-	' 2>/dev/null
+	cat_effective "$1" | run_awk "$POLICY_VALIDATE_AWK" 2>/dev/null
 }
 
 make_policy() {
@@ -323,7 +306,7 @@ restore_orig_mode_once() {
 # Single source of truth for preflight fast-exit conditions (used by service.sh to skip the 60s
 # audio readiness poll when _apply_main_locked will exit immediately).
 preflight_should_fast_exit() {
-	if pending_is_cross_boot || is_fp_locked_out || upstream_conflict_active 0 || ! compat_check; then
+	if pending_is_cross_boot || is_fp_locked_out || upstream_conflict_active 0 || ! compat_check 1; then
 		return 0
 	fi
 	if [ -z "$RESETPROP" ] || [ ! -x "$RESETPROP" ]; then
@@ -332,8 +315,14 @@ preflight_should_fast_exit() {
 	return 1
 }
 
+log_redacted() {
+	if [ -n "$1" ]; then
+		printf '%s\n' "$1" | redact_kptrs >> "$LOG"
+	fi
+}
+
 _apply_main_locked() {
-	local cur_boot base expected_sha actual_sha mode insmod_err PATCHED_HAL
+	local cur_boot base adj_base mode insmod_err hal_need_bind=0 stage_rc hal_out hal_reason
 	ensure_state_dir
 	BUILD_FP=$(getprop ro.build.fingerprint 2>/dev/null || true)
 	OLD_TRUEHD=""
@@ -373,7 +362,7 @@ _apply_main_locked() {
 		return 1
 	fi
 
-	if ! compat_check; then
+	if ! compat_check 1; then
 		stop_watcher
 		restore_orig_mode_once
 		fail "$COMPAT_REASON"
@@ -388,28 +377,69 @@ _apply_main_locked() {
 
 	if ! compat_runtime; then
 		# Do not kill an active watcher if a manual re-run hits a transient runtime readiness check.
-		if mounted "$AUDIO_HAL"; then
-			log "WARN: runtime readiness check failed while already mounted ($COMPAT_REASON)"
+		if module_active; then
+			log "WARN: runtime readiness check failed while already active ($COMPAT_REASON)"
 			return 1
 		fi
 		fail "$COMPAT_REASON"
 		return 1
 	fi
 
-	# Preflight passed: stop any previous watcher before mutating mounts/audio services.
-	stop_watcher
+	# Validate and stage patched HAL in a single pass BEFORE stopping watcher, arming $PENDING,
+	# loading kernel modules, or mutating mounts.
+	if mounted "$AUDIO_HAL"; then
+		stage_rc=0
+		hal_out=$(run_elf_patcher check-hal "$AUDIO_HAL" 2>&1) || stage_rc=$?
+		if [ "$stage_rc" -ne 0 ] || [ "$hal_out" != patched ]; then
+			[ "$stage_rc" -ne 0 ] && [ -n "$hal_out" ] && log "check-hal: $hal_out"
+			if [ "$stage_rc" -eq 0 ]; then
+				hal_reason="mounted audio HAL is not patched"
+			else
+				hal_reason=$(hal_patcher_error_reason "$stage_rc")
+			fi
+			restore_orig_mode_once
+			fail "$hal_reason"
+			return 1
+		fi
+		log "patched HAL already mounted"
+	else
+		stage_rc=0
+		patch_and_stage_elf patch-hal "$AUDIO_HAL" "$GEN_HAL" 0644 u:object_r:vendor_file:s0 || stage_rc=$?
+		if [ "$stage_rc" -eq "$PATCH_RC_OK" ]; then
+			hal_need_bind=1
+		elif [ "$stage_rc" -eq "$PATCH_RC_ALREADY_PATCHED" ]; then
+			log "audio HAL already patched on disk; skipping bind mount"
+		else
+			[ -n "$PATCH_ERR" ] && log "patch-hal: $PATCH_ERR"
+			if [ "$stage_rc" -eq "$PATCH_RC_STAGE_ERR" ]; then
+				hal_reason="could not stage or label the patched HAL"
+			else
+				hal_reason=$(hal_patcher_error_reason "$stage_rc")
+			fi
+			restore_orig_mode_once
+			fail "$hal_reason"
+			return 1
+		fi
+	fi
 
+	# Read-only validation and staging passed: stop any previous watcher and arm crash guard
+	# right before mutating kernel modules, mounts, or audio services.
+	stop_watcher
 	atomic_write_text "$PENDING" "${cur_boot:-unknown}" || touch "$PENDING"
 	sync
 
-	# 1. Kernel helper for 192 kHz HDMI audio (needed for TrueHD)
+	# 1. Kernel helper for 192 kHz HDMI audio (needed for TrueHD), adapting .data offset dynamically
 	if ! t9015_helper_loaded; then
 		base=$(t9015_data_base)
 		is_nonzero_hex_addr "$base" || { fail "could not read the codec driver's address" lockout; return 1; }
-		if ! insmod_err=$("$SYS_BIN/insmod" "$HELPER" data_base="$base" 2>&1); then
-			if [ -n "$insmod_err" ]; then
-				printf '%s\n' "$insmod_err" | redact_kptrs >> "$LOG"
-			fi
+		if ! adj_base=$(run_elf_patcher find-t9015-offset "$T9015_KO" "$base" 2>&1) ||
+		   ! is_nonzero_hex_addr "$adj_base"; then
+			log_redacted "$adj_base"
+			fail "could not compute the codec driver's .data offset" lockout
+			return 1
+		fi
+		if ! insmod_err=$("$SYS_BIN/insmod" "$HELPER" data_base="$adj_base" 2>&1); then
+			log_redacted "$insmod_err"
 			dmesg 2>/dev/null | grep t9015rate | tail -n 3 | redact_kptrs >> "$LOG" || true
 			fail "kernel helper refused to load" lockout
 			return 1
@@ -417,30 +447,8 @@ _apply_main_locked() {
 		log "kernel helper loaded"
 	fi
 
-	# 2. Patched HAL with DTS-HD support
-	resolve_hal_variant || { fail "audio HAL is not a build this module has patched" rollback; return 1; }
-	if mounted "$AUDIO_HAL"; then
-		log "patched HAL already mounted (variant=$HAL_VARIANT)"
-	else
-		case "$HAL_VARIANT" in
-		ca)
-			PATCHED_HAL="$MODDIR/hal/audio.primary.amlogic.patched.so"
-			expected_sha="$HAL_PATCHED_CA"
-			;;
-		us)
-			PATCHED_HAL="$MODDIR/hal/audio.primary.amlogic.patched.us.so"
-			expected_sha="$HAL_PATCHED_US"
-			;;
-		*) fail "audio HAL is not a build this module has patched" rollback; return 1 ;;
-		esac
-		[ -f "$PATCHED_HAL" ] || { fail "patched HAL binary not found" rollback; return 1; }
-		actual_sha=$(file_sha256 "$PATCHED_HAL")
-		[ "$actual_sha" = "$expected_sha" ] || { fail "patched HAL checksum mismatch" rollback; return 1; }
-		log "HAL variant: $HAL_VARIANT"
-		stage_file "$PATCHED_HAL" "$GEN_HAL" 0644 u:object_r:vendor_file:s0 || {
-			fail "could not stage or label the patched HAL" rollback
-			return 1
-		}
+	# 2. Mount the on-device patched HAL staged above
+	if [ "$hal_need_bind" = 1 ]; then
 		bind "$GEN_HAL" "$AUDIO_HAL" || { fail "could not mount the patched HAL" rollback; return 1; }
 		log "patched HAL mounted"
 	fi

@@ -1,4 +1,4 @@
-_ONN_KEEP_ENV=1
+_ONN_INSTALLER_MODE=1
 MODDIR="$MODPATH"
 . "$MODPATH/common/compat.sh"
 
@@ -14,6 +14,10 @@ if upstream_conflict_active 1; then
 fi
 
 ui_print "- Checking device and firmware"
+
+if [ ! -L "$MODPATH/bin/elf_patcher" ] && [ -f "$MODPATH/bin/elf_patcher" ] && [ ! -x "$MODPATH/bin/elf_patcher" ]; then
+	chmod 0755 "$MODPATH/bin/elf_patcher" 2>/dev/null || true
+fi
 
 if ! compat_check; then
 	ui_print "! $COMPAT_REASON"
@@ -32,6 +36,7 @@ ui_print "  (Auto / Manual / None) as normal."
 ui_print "- To turn it off: disable or remove it in Magisk and reboot."
 
 set_perm_recursive "$MODPATH" 0 0 0755 0644
+set_perm "$MODPATH/bin/elf_patcher" 0 0 0755
 set_perm "$MODPATH/service.sh" 0 0 0755
 set_perm "$MODPATH/action.sh" 0 0 0755
 set_perm "$MODPATH/uninstall.sh" 0 0 0755

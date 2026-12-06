@@ -1,7 +1,7 @@
 #!/bin/sh
-# Host unit & integration tests for Milestone 2 shell scripts (constants.sh, compat.sh, dtshd.sh,
-# apply.sh, service.sh, customize.sh, uninstall.sh, action.sh, tools/pull_device_info.sh).
-# Runs completely in an isolated temp sandbox.
+# Host unit & integration tests for module shell scripts and on-device ELF patcher integration
+# (constants.sh, compat.sh, dtshd.sh, apply.sh, service.sh, customize.sh, uninstall.sh, action.sh,
+# tools/pull_device_info.sh). Runs completely in an isolated temp sandbox.
 set -eu
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -18,10 +18,22 @@ BOOT_ID="11111111-2222-3333-4444-555555555555"
 # Source side-effect-free production constants directly (single source of truth).
 # shellcheck source=../module/common/constants.sh
 . "$MOD_SRC/common/constants.sh"
-FIRST_BUILD=$(printf '%s\n' "$SUPPORTED_BUILDS" | grep '|' | head -n 1)
-STOCK_DEVICE=$(printf '%s\n' "$FIRST_BUILD" | cut -d'|' -f1)
-STOCK_KERNEL=$(printf '%s\n' "$FIRST_BUILD" | cut -d'|' -f2)
-STOCK_KO_SHA=$(printf '%s\n' "$FIRST_BUILD" | cut -d'|' -f3)
+FIRST_PLATFORM=$(printf '%s\n' "$SUPPORTED_PLATFORMS" | grep '|' | head -n 1)
+STOCK_DEVICE=$(printf '%s\n' "$FIRST_PLATFORM" | cut -d'|' -f1)
+STOCK_KERNEL=$(printf '%s\n' "$FIRST_PLATFORM" | cut -d'|' -f2)
+
+SUITE_TMP=$(mktemp -d)
+cleanup_suite_tmp() { rm -rf "$SUITE_TMP"; }
+trap cleanup_suite_tmp EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+HOST_PATCHER="$SUITE_TMP/elf_patcher"
+GEN_FIXTURES="$REPO_ROOT/tests/gen_fixtures.py"
+"$REPO_ROOT/src/patcher/build.sh" --host "$HOST_PATCHER"
+python3 "$GEN_FIXTURES" hal "$SUITE_TMP/stock_hal.so"
+python3 "$GEN_FIXTURES" amladecs "$SUITE_TMP/stock_amladecs.so"
+python3 "$GEN_FIXTURES" ko "$SUITE_TMP/stock_t9015.ko"
 
 TESTS_RUN=0
 TESTS_FAILED=0
@@ -139,27 +151,6 @@ run_test() {
 	fi
 }
 
-# Write hex string to binary file at byte offset using pure POSIX sh + dd.
-write_hex_at() {
-	f="$1" off="$2" h="$3"
-	(
-		while [ -n "$h" ]; do
-			pair=${h%"${h#??}"}
-			printf '%b' "\\0$(printf '%03o' "0x$pair")"
-			h=${h#??}
-		done
-	) | dd of="$f" bs=1 seek="$off" conv=notrunc 2>/dev/null
-}
-
-# Create a synthetic 28 KB libamladecs.so from constants.sh patch sites.
-make_stock_libamladecs() {
-	dst="$1"
-	dd if=/dev/zero of="$dst" bs=1024 count=28 2>/dev/null
-	write_hex_at "$dst" $((AMLADECS_OFF_FMT)) "$AMLADECS_OLD_FMT"
-	write_hex_at "$dst" $((AMLADECS_OFF_CH)) "$AMLADECS_OLD_CH"
-	write_hex_at "$dst" $((AMLADECS_OFF_RATE)) "$AMLADECS_OLD_RATE"
-}
-
 make_mock_files() {
 	d="$1"
 	mkdir -p "$d/bin" "$d/proc/1" "$d/proc/sys/kernel/random" "$d/proc/asound" \
@@ -167,15 +158,16 @@ make_mock_files() {
 		"$d/adb/magisk" "$d/adb/modules" "$d/adb/modules_update" "$d/adb/onn_lossless" \
 		"$d/vendor/lib/hw" "$d/vendor/lib/modules" "$d/vendor/etc" \
 		"$d/odm/lib" "$d/odm/etc" "$d/system_ext/priv-app/TvSettingsTwoPanel" \
-		"$d/mod/common" "$d/mod/hal" "$d/mod/kernel"
+		"$d/mod/bin" "$d/mod/common" "$d/mod/hal" "$d/mod/kernel"
 
 	cp "$MOD_SRC/module.prop" "$d/mod/module.prop"
 	cp "$MOD_SRC/service.sh" "$MOD_SRC/action.sh" "$MOD_SRC/customize.sh" "$MOD_SRC/uninstall.sh" "$d/mod/"
 	cp "$MOD_SRC/common/constants.sh" "$MOD_SRC/common/compat.sh" "$MOD_SRC/common/apply.sh" "$MOD_SRC/common/dtshd.sh" "$d/mod/common/"
 	cp "$MOD_SRC/hal/libHwAudio_dtshd.so" "$d/mod/hal/libHwAudio_dtshd.so"
-	cp "$MOD_SRC/hal/audio.primary.amlogic.patched.so" "$d/mod/hal/audio.primary.amlogic.patched.so"
-	cp "$MOD_SRC/hal/audio.primary.amlogic.patched.us.so" "$d/mod/hal/audio.primary.amlogic.patched.us.so"
-	touch "$d/mod/kernel/t9015rate.ko" "$d/vendor/lib/modules/amlogic-snd-codec-t9015.ko"
+	cp "$HOST_PATCHER" "$d/mod/bin/elf_patcher"
+	chmod 0755 "$d/mod/bin/elf_patcher"
+	touch "$d/mod/kernel/t9015rate.ko"
+	cp "$SUITE_TMP/stock_t9015.ko" "$d/vendor/lib/modules/amlogic-snd-codec-t9015.ko"
 
 	printf '2\n' > "$d/proc/sys/kernel/kptr_restrict"
 	printf '%s\n' "$BOOT_ID" > "$d/proc/sys/kernel/random/boot_id"
@@ -185,9 +177,9 @@ make_mock_files() {
 	: > "$d/proc/1/mounts"
 	: > "$d/proc/modules"
 
-	cp "$MOD_SRC/hal/audio.primary.amlogic.patched.so" "$d/vendor/lib/hw/audio.primary.amlogic.so"
+	cp "$SUITE_TMP/stock_hal.so" "$d/vendor/lib/hw/audio.primary.amlogic.so"
 	touch "$d/odm/lib/libHwAudio_dtshd.so" "$d/system_ext/priv-app/TvSettingsTwoPanel/TvSettingsTwoPanel.apk"
-	make_stock_libamladecs "$d/vendor/lib/libamladecs.so"
+	cp "$SUITE_TMP/stock_amladecs.so" "$d/vendor/lib/libamladecs.so"
 
 	# HDMI Out puts role="sink" before tagName="HDMI Out" to verify attribute-order independence
 	cat > "$d/odm/etc/audio_policy_configuration.xml" <<-'EOF'
@@ -235,13 +227,23 @@ make_mock_bins() {
 	nsenter)
 		while [ "$1" != "--" ]; do shift; done
 		shift
-		if [ "$1" = "cat" ] && [ -n "${MOCK_ROOT_MNTNS_DIR:-}" ]; then
-			base=$(basename -- "$2")
-			if [ -f "$MOCK_ROOT_MNTNS_DIR/$base" ]; then exec cat "$MOCK_ROOT_MNTNS_DIR/$base"; fi
+		if [ "${MOCK_NSENTER_HIDE_MODPATH:-0}" = 1 ] && [ "$(basename -- "$1")" = "elf_patcher" ]; then
+			exit 127
+		fi
+		if [ -n "${MOCK_ROOT_MNTNS_DIR:-}" ]; then
+			if [ "$1" = "cat" ]; then
+				base=$(basename -- "$2")
+				if [ -f "$MOCK_ROOT_MNTNS_DIR/$base" ]; then exec cat "$MOCK_ROOT_MNTNS_DIR/$base"; fi
+			elif [ "$(basename -- "$1")" = "elf_patcher" ] && [ $# -ge 3 ]; then
+				base=$(basename -- "$3")
+				if [ -f "$MOCK_ROOT_MNTNS_DIR/$base" ]; then
+					_bin="$1"; _sub="$2"; shift 3
+					exec "$_bin" "$_sub" "$MOCK_ROOT_MNTNS_DIR/$base" "$@"
+				fi
+			fi
 		fi
 		exec "$@"
 		;;
-	grep | dd | od | tr | awk | flock) exec "$cmd" "$@" ;;
 	pgrep)
 		[ "$(cat "$MOCK_DIR/svc.vendor.audio-hal" 2>/dev/null || true)" = "running" ] || exit 1
 		if [ -f "$MOCK_DIR/pgrep.pid" ]; then cat "$MOCK_DIR/pgrep.pid"; else cat "$MOCK_DIR/pid.vendor.audio-hal"; fi
@@ -259,14 +261,6 @@ make_mock_bins() {
 	cat > "$d/bin/sha256sum" <<-EOF
 	#!/bin/sh
 	case "\${1:-}" in
-	*amlogic-snd-codec-t9015.ko)
-		if [ "\${MOCK_BAD_KO:-0}" = 1 ]; then
-			printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "\$1"
-		else
-			printf '%s  %s\n' "$STOCK_KO_SHA" "\$1"
-		fi
-		exit 0
-		;;
 	*aml_audio_config.json)
 		if [ -f "\$1" ] && grep -q STOCK_MARKER "\$1" 2>/dev/null; then
 			printf '%s  %s\n' "$AML_CONFIG_STOCK_SHA256" "\$1"
@@ -301,6 +295,8 @@ make_mock_bins() {
 		m=$(cat "$MOCK_DIR/mode.state")
 		if [ "${MOCK_MULTILINE_PARCEL:-0}" = 1 ]; then
 			printf "Result: Parcel(\n  0x00000000: 00000000 %08x '........')\n" "$m"
+		elif [ "${MOCK_TAB_PARCEL:-0}" = 1 ]; then
+			printf "Result: Parcel(\t00000000 %08x   '........')\n" "$m"
 		else
 			printf "Result: Parcel(00000000 %08x   '........')\n" "$m"
 		fi
@@ -382,12 +378,18 @@ make_mock_bins() {
 	cat > "$d/bin/mount" <<-'EOF'
 	#!/bin/sh
 	[ "$1" = "--bind" ] || exit 1
+	src="$2"
 	dst="$3"
 	echo "mount $dst" >> "$MOCK_DIR/events.log"
 	if [ -n "${MOCK_FAIL_MOUNT_PAT:-}" ]; then
 		case "$dst" in *"$MOCK_FAIL_MOUNT_PAT"*) exit 1 ;; esac
 	fi
-	printf 'none %s ext4 rw 0 0\n' "$(readlink -f "$dst")" >> "$MOCK_DIR/proc/1/mounts"
+	real=$(readlink -f "$dst")
+	bak="$MOCK_DIR/bind_orig/$(basename -- "$real")"
+	mkdir -p "$MOCK_DIR/bind_orig"
+	[ -f "$bak" ] || cp "$real" "$bak"
+	cp "$src" "$real"
+	printf 'none %s ext4 rw 0 0\n' "$real" >> "$MOCK_DIR/proc/1/mounts"
 	EOF
 
 	cat > "$d/bin/umount" <<-'EOF'
@@ -399,6 +401,10 @@ make_mock_bins() {
 	[ "${MOCK_UMOUNT_ALWAYS_FAIL:-0}" = 1 ] && exit 1
 	[ -z "$lazy" ] && [ "${MOCK_UMOUNT_EBUSY:-0}" = 1 ] && exit 1
 	real=$(readlink -f "$dst")
+	bak="$MOCK_DIR/bind_orig/$(basename -- "$real")"
+	if [ -f "$bak" ]; then
+		mv -f "$bak" "$real"
+	fi
 	grep -vF " $real " "$MOCK_DIR/proc/1/mounts" > "$MOCK_DIR/proc/1/mounts.tmp" || true
 	mv "$MOCK_DIR/proc/1/mounts.tmp" "$MOCK_DIR/proc/1/mounts"
 	EOF
@@ -526,11 +532,13 @@ run_apply_main() {
 }
 
 run_customize() {
-	env_run "$1" sh -c '
+	d="$1"
+	shift
+	env_run "$d" "$@" sh -c '
 		ui_print() { :; }
 		abort() { echo "ABORT: $1"; exit 42; }
-		set_perm_recursive() { :; }
-		set_perm() { :; }
+		set_perm_recursive() { [ -f "$MODPATH/bin/elf_patcher" ] && chmod 0644 "$MODPATH/bin/elf_patcher"; }
+		set_perm() { [ -e "$1" ] && chmod "$4" "$1"; }
 		. "$MODPATH/customize.sh"
 	'
 }
@@ -560,9 +568,9 @@ test_manager_tool_detection_and_security_guards() {
 	assert_cmd_fails env_run "$d" sh -c '. "$MODDIR/common/compat.sh"; _is_trusted_magisk_dir "/dev/a/b"'
 	assert_cmd_fails env_run "$d" sh -c '. "$MODDIR/common/compat.sh"; _is_trusted_magisk_dir "/tmp"'
 
-	# _ONN_KEEP_ENV is unset immediately inside compat.sh so it cannot leak to child processes
-	leaked=$(env_run "$d" _ONN_KEEP_ENV=1 sh -c '. "$MODDIR/common/compat.sh"; printf "%s" "${_ONN_KEEP_ENV:-}"')
-	assert_eq "$leaked" "" "_ONN_KEEP_ENV unset after sourcing compat.sh"
+	# _ONN_INSTALLER_MODE is unset immediately inside compat.sh so it cannot leak to child processes
+	leaked=$(env_run "$d" _ONN_INSTALLER_MODE=1 sh -c '. "$MODDIR/common/compat.sh"; printf "%s" "${_ONN_INSTALLER_MODE:-}"')
+	assert_eq "$leaked" "" "_ONN_INSTALLER_MODE unset after sourcing compat.sh"
 }
 
 test_kptr_restrict_atomic_write_and_log_rotation() {
@@ -596,25 +604,60 @@ test_digital_mode_parcel_parsing() {
 
 	printf '3\n' > "$d/mode.state"
 	assert_eq "$(env_run "$d" sh -c '. "$MODDIR/common/compat.sh"; digital_mode_get')" "3" "single-line parcel"
+	assert_eq "$(env_run "$d" MOCK_TAB_PARCEL=1 sh -c '. "$MODDIR/common/compat.sh"; digital_mode_get')" "3" "tab parcel"
 	assert_eq "$(env_run "$d" MOCK_MULTILINE_PARCEL=1 sh -c '. "$MODDIR/common/compat.sh"; digital_mode_get')" "3" "multi-line parcel"
 	assert_cmd_fails env_run "$d" MOCK_PARCEL_ERROR=1 sh -c '. "$MODDIR/common/compat.sh"; digital_mode_get >/dev/null 2>&1'
 }
 
-test_mounted_and_hal_variant_cache() {
+test_mounted_and_compat_check_cache() {
 	d=$(make_env)
 
 	printf 'none %s/vendor/lib/hw/audioXprimaryXamlogicXso ext4 rw 0 0\n' "$d" > "$d/proc/1/mounts"
 	env_run "$d" sh -c '
 		. "$MODDIR/common/compat.sh"
 		if mounted "$AUDIO_HAL"; then exit 1; fi
-		resolve_hal_variant || exit 1
-		[ "$HAL_VARIANT" = "ca" ] || exit 1
+		is_nonzero_hex_addr "0xffffffc001000000" || exit 1
+		is_nonzero_hex_addr "0xffff800000000008" || exit 1
+		if is_nonzero_hex_addr "0xffffffc001000004"; then exit 1; fi
+		if is_nonzero_hex_addr "0x0000000000001000"; then exit 1; fi
+		if is_nonzero_hex_addr "0x0001000000000000"; then exit 1; fi
+		if is_nonzero_hex_addr "0xffff000000000000"; then exit 1; fi
+		compat_check 1 || exit 1
+		compat_check || exit 1
 		rm -f "$AUDIO_HAL"
-		resolve_hal_variant || exit 1
-		[ "$HAL_VARIANT" = "ca" ] || exit 1
+		compat_check || exit 1
 	'
-	cp "$MOD_SRC/hal/audio.primary.amlogic.patched.us.so" "$d/vendor/lib/hw/audio.primary.amlogic.so"
-	assert_eq "$(env_run "$d" sh -c '. "$MODDIR/common/compat.sh"; resolve_hal_variant && echo "$HAL_VARIANT"')" "us" "US HAL variant"
+
+	# Patched HAL on disk is also accepted by compat_check
+	d2=$(make_env)
+	"$HOST_PATCHER" patch-hal "$d2/vendor/lib/hw/audio.primary.amlogic.so" "$d2/patched_hal.so"
+	mv "$d2/patched_hal.so" "$d2/vendor/lib/hw/audio.primary.amlogic.so"
+	env_run "$d2" sh -c '. "$MODDIR/common/compat.sh"; compat_check'
+
+	# Broken HAL fails level-2 compat_check WITHOUT poisoning subsequent level-1 compat_check 1
+	d3=$(make_env)
+	python3 "$GEN_FIXTURES" hal "$d3/vendor/lib/hw/audio.primary.amlogic.so" --broken-p1
+	env_run "$d3" sh -c '
+		. "$MODDIR/common/compat.sh"
+		if compat_check; then exit 1; fi
+		compat_check 1 || exit 1
+		if compat_check; then exit 1; fi
+	'
+
+	d4=$(make_env)
+	python3 "$GEN_FIXTURES" hal "$d4/vendor/lib/hw/audio.primary.amlogic.so" --no-truehd-prop
+	reason=$(env_run "$d4" sh -c '. "$MODDIR/common/compat.sh"; compat_check || echo "$COMPAT_REASON"')
+	assert_eq "$reason" "audio HAL has no TrueHD passthrough switch" "missing TrueHD prop reason"
+
+	# Symlink ELF_PATCHER rejected; exec error (rc=126) reported distinctly from layout mismatch
+	d5=$(make_env)
+	ln -s "$HOST_PATCHER" "$d5/sym_patcher"
+	assert_cmd_fails env_run "$d5" ELF_PATCHER="$d5/sym_patcher" sh -c '. "$MODDIR/common/compat.sh"; compat_check'
+
+	printf '#!/bin/sh\nexit 126\n' > "$d5/bad_exec"
+	chmod 0755 "$d5/bad_exec"
+	reason=$(env_run "$d5" ELF_PATCHER="$d5/bad_exec" sh -c '. "$MODDIR/common/compat.sh"; compat_check || echo "$COMPAT_REASON"')
+	assert_eq "$reason" "ELF patcher failed to execute (exit 126)" "exec error distinction"
 }
 
 test_ensure_bypass_1_to_3_toggle() {
@@ -630,18 +673,15 @@ test_ensure_bypass_1_to_3_toggle() {
 test_dtshd_standalone_clean_state_and_partial_mount() {
 	d=$(make_env)
 
+	# Use a shifted OTA offset in libamladecs.so to verify dynamic signature discovery
+	python3 "$GEN_FIXTURES" amladecs "$d/vendor/lib/libamladecs.so" --patch-off 0x380
+
 	# Remove $STATE completely to verify dtshd.sh truly works standalone without apply.sh!
 	rm -rf "$d/adb/onn_lossless"
 	printf 'none %s ext4 rw 0 0\n' "$(readlink -f "$d/vendor/lib/libamladecs.so")" > "$d/proc/1/mounts"
 	env_run "$d" sh -c '
 		. "$MODDIR/common/compat.sh"
 		. "$MODDIR/common/dtshd.sh"
-		if hex2bin "abc" >/dev/null 2>&1; then exit 1; fi
-		if hex2bin "zz"  >/dev/null 2>&1; then exit 1; fi
-		if hex2bin ""    >/dev/null 2>&1; then exit 1; fi
-		if patch_at "$AMLADECS" 0 "" "" >/dev/null 2>&1; then exit 1; fi
-		cp "$AMLADECS" "$MOCK_DIR/upper.so"
-		patch_at "$MOCK_DIR/upper.so" $((AMLADECS_OFF_FMT)) 4FF03060 4FF04060 || exit 1
 		apply_dtshd
 		[ "$DTSHD_MOUNTED" = 1 ] || exit 1
 		mounted "$AMLADECS" && mounted "$DTS_LIB" || exit 1
@@ -650,6 +690,21 @@ test_dtshd_standalone_clean_state_and_partial_mount() {
 	'
 	assert_file_contains "$d/events.log" "^umount $d/vendor/lib/libamladecs.so$"
 	assert_file_contains "$d/events.log" "^mount $d/odm/lib/libHwAudio_dtshd.so$"
+
+	# Diverged mount namespace (isolated su): caller sees already-patched libamladecs.so while PID 1
+	# has stock libamladecs.so -> elf_patcher runs in PID 1 mntns and bind-mounts BOTH files!
+	d2=$(make_env)
+	mkdir -p "$d2/root_mntns"
+	cp "$d2/vendor/lib/libamladecs.so" "$d2/root_mntns/libamladecs.so"
+	"$HOST_PATCHER" patch-amladecs "$d2/vendor/lib/libamladecs.so" "$d2/caller_patched.so"
+	mv "$d2/caller_patched.so" "$d2/vendor/lib/libamladecs.so"
+	env_run "$d2" MOCK_ROOT_MNTNS_DIR="$d2/root_mntns" sh -c '
+		. "$MODDIR/common/compat.sh"
+		. "$MODDIR/common/dtshd.sh"
+		apply_dtshd && [ "$DTSHD_MOUNTED" = 1 ]
+	'
+	assert_file_contains "$d2/events.log" "^mount $d2/vendor/lib/libamladecs.so$"
+	assert_file_contains "$d2/events.log" "^mount $d2/odm/lib/libHwAudio_dtshd.so$"
 }
 
 test_dtshd_error_paths() {
@@ -666,15 +721,22 @@ test_dtshd_error_paths() {
 	assert_file_contains "$d2/events.log" "^umount $d2/vendor/lib/libamladecs.so$"
 	assert_file_contains "$d2/adb/onn_lossless/apply.log" 'undoing wrapper mount'
 
-	# 3. chcon failure & non-matching bytes emit distinct diagnostic log reasons
+	# 3. chcon failure with pre-mounted DTS_LIB unbinds orphaned DTS_LIB (all-or-nothing invariant!)
 	d3=$(make_env)
+	printf 'none %s ext4 rw 0 0\n' "$(readlink -f "$d3/odm/lib/libHwAudio_dtshd.so")" > "$d3/proc/1/mounts"
 	assert_cmd_fails env_run "$d3" MOCK_CHCON_FAIL=1 sh -c '. "$MODDIR/common/compat.sh"; . "$MODDIR/common/dtshd.sh"; apply_dtshd'
+	assert_file_contains "$d3/events.log" "^umount $d3/odm/lib/libHwAudio_dtshd.so$"
 	assert_file_contains "$d3/adb/onn_lossless/apply.log" 'failed staging or labeling'
 
 	d4=$(make_env)
-	dd if=/dev/zero of="$d4/vendor/lib/libamladecs.so" bs=1024 count=28 2>/dev/null
+	python3 "$GEN_FIXTURES" amladecs "$d4/vendor/lib/libamladecs.so" --empty
 	assert_cmd_fails env_run "$d4" sh -c '. "$MODDIR/common/compat.sh"; . "$MODDIR/common/dtshd.sh"; apply_dtshd'
-	assert_file_contains "$d4/adb/onn_lossless/apply.log" 'not the expected build'
+	assert_file_contains "$d4/adb/onn_lossless/apply.log" 'signature not found'
+
+	# 4. Exec failure (>=126) in dtshd.sh logs exec error cleanly (not incompatibility)
+	d5=$(make_env)
+	assert_cmd_fails env_run "$d5" MOCK_NSENTER_HIDE_MODPATH=1 sh -c '. "$MODDIR/common/compat.sh"; . "$MODDIR/common/dtshd.sh"; apply_dtshd'
+	assert_file_contains "$d5/adb/onn_lossless/apply.log" 'ELF patcher failed to execute (exit 127)'
 }
 
 test_validate_policy_self_closing_guard() {
@@ -695,6 +757,7 @@ test_validate_policy_self_closing_guard() {
 	    </devicePorts>
 	    <surroundSound>
 	        <formats>
+	            <format name="AUDIO_FORMAT_AC3" />
 	            <format name="AUDIO_FORMAT_DOLBY_TRUEHD" />
 	            <format name="AUDIO_FORMAT_DTS_HD" />
 	        </formats>
@@ -710,27 +773,34 @@ test_validate_policy_self_closing_guard() {
 	'
 }
 
-test_apply_happy_path_us_hal_rerun_and_step1_lockout() {
+test_apply_happy_path_ota_adapt_rerun_and_step1_lockout() {
 	d=$(make_env)
 
-	cp "$MOD_SRC/hal/audio.primary.amlogic.patched.us.so" "$d/vendor/lib/hw/audio.primary.amlogic.so"
+	# Simulate a vendor-only OTA: shifted T9015 .data offset (0x188 = +0x48),
+	# shifted HAL DTS cap offset (0x88) + line number, and shifted libamladecs.so!
+	python3 "$GEN_FIXTURES" ko "$d/vendor/lib/modules/amlogic-snd-codec-t9015.ko" --play-off 0x188
+	python3 "$GEN_FIXTURES" hal "$d/vendor/lib/hw/audio.primary.amlogic.so" --dts-cap-off 0x88 --line-num 0x2345 --text-vaddr 0x31000
+	python3 "$GEN_FIXTURES" amladecs "$d/vendor/lib/libamladecs.so" --patch-off 0x420
+
 	printf '201\n202\n202\n202\n202\n' > "$d/hal_pid_seq"
 	printf '202\n' > "$d/pid.vendor.audio-hal"
 
 	run_apply_main "$d" STABILITY_SOAK_SECS=2 AUDIO_RESTART_SETTLE_SECS=1 MOCK_TVSETTINGS_MATCH=1
 
-	assert_file_contains "$d/events.log" '^insmod '
+	# Verify adjusted 64-bit kernel data_base = 0xffffffc001000000 + (0x188 - 0x140) = 0xffffffc001000048
+	assert_file_contains "$d/events.log" 'insmod .* data_base=0xffffffc001000048$'
 	assert_file_contains "$d/events.log" "^mount $d/vendor/lib/hw/audio.primary.amlogic.so$"
 	assert_file_contains "$d/events.log" "^mount $d/odm/etc/audio_policy_configuration.xml$"
 	assert_file_contains "$d/events.log" "^mount $d/vendor/etc/aml_audio_config.json$"
 	assert_file_contains "$d/events.log" "^mount $d/vendor/lib/libamladecs.so$"
 	assert_file_contains "$d/events.log" "^mount $d/odm/lib/libHwAudio_dtshd.so$"
 	assert_file_contains "$d/events.log" "^cmd overlay enable --user 0 $OVERLAY_PKG$"
+	assert_eq "$("$HOST_PATCHER" check-hal "$d/adb/onn_lossless/audio.primary.amlogic.so")" "patched" "staged HAL verified patched"
 	assert_eq "$(cat "$d/hal_mode.state")" "BYPASS" "BYPASS active"
 	assert_not_exists "$d/adb/onn_lossless/apply.pending"
 	assert_eq "$(stat -c '%a' "$d/mod/module.prop")" "644" "module.prop mode 0644"
 	assert_file_not_contains "$d/adb/onn_lossless/apply.log" '0xffffffc001000000'
-	assert_file_contains "$d/adb/onn_lossless/apply.log" 'HAL variant: us'
+	assert_file_contains "$d/adb/onn_lossless/apply.log" 'patched HAL mounted'
 
 	# Idempotent same-boot re-run preserves orig_props and disables overlay on APK mismatch
 	: > "$d/events.log"
@@ -740,9 +810,11 @@ test_apply_happy_path_us_hal_rerun_and_step1_lockout() {
 	assert_file_contains "$d/adb/onn_lossless/orig_props" '^forceddp=true$'
 	assert_file_contains "$d/events.log" "^cmd overlay disable --user 0 $OVERLAY_PKG$"
 
-	# Separate sandbox: Step 1 insmod failure redacts kptrs, disables overlay, locks out via failed_fingerprint,
-	# AND preserves caller EXIT trap under set -eu
+	# Separate sandbox: Step 1 insmod failure redacts kptrs, disables overlay, restores orig_mode once,
+	# locks out via failed_fingerprint, AND preserves caller EXIT trap under set -eu
 	d2=$(make_env)
+	printf '1\n' > "$d2/adb/onn_lossless/orig_mode"
+	printf '3\n' > "$d2/mode.state"
 	env_run "$d2" MOCK_INSMOD_FAIL=1 sh -eu -c '
 		trap "printf kept > \"$MOCK_DIR/trap_ok\"" EXIT
 		. "$MODDIR/common/compat.sh"
@@ -751,9 +823,63 @@ test_apply_happy_path_us_hal_rerun_and_step1_lockout() {
 	'
 	assert_eq "$(cat "$d2/trap_ok")" "kept" "apply_main preserved caller EXIT trap under set -e"
 	assert_file_contains "$d2/events.log" "^cmd overlay disable --user 0 $OVERLAY_PKG$"
+	assert_file_contains "$d2/events.log" '^digital_mode_set 1$'
+	assert_not_exists "$d2/adb/onn_lossless/orig_mode"
 	assert_exists "$d2/adb/onn_lossless/failed_fingerprint"
 	assert_file_contains "$d2/adb/onn_lossless/apply.log" '<redacted>'
 	assert_file_not_contains "$d2/adb/onn_lossless/apply.log" 'ffffffc001000000'
+
+	# Separate sandbox: pre-patched HAL + pre-patched libamladecs.so on disk still starts watcher,
+	# mounts libHwAudio_dtshd.so, and allows action.sh BYPASS auto-recovery!
+	d3=$(make_env)
+	"$HOST_PATCHER" patch-hal "$d3/vendor/lib/hw/audio.primary.amlogic.so" "$d3/p_hal.so"
+	mv "$d3/p_hal.so" "$d3/vendor/lib/hw/audio.primary.amlogic.so"
+	"$HOST_PATCHER" patch-amladecs "$d3/vendor/lib/libamladecs.so" "$d3/p_ad.so"
+	mv "$d3/p_ad.so" "$d3/vendor/lib/libamladecs.so"
+	env_run "$d3" BOOT_POLL_TIMEOUT=6 BOOT_SETTLE_SECS=0 STABILITY_SOAK_SECS=0 \
+		AUDIO_RESTART_SETTLE_SECS=0 WATCHER_INTERVAL=1 WATCHER_SETTLE_SECS=0 sh "$d3/mod/service.sh"
+	wait_until 10 grep -qs "^$BOOT_ID " "$d3/adb/onn_lossless/watcher.pid"
+	assert_file_not_contains "$d3/events.log" "^mount $d3/vendor/lib/hw/audio.primary.amlogic.so$"
+	assert_file_not_contains "$d3/events.log" "^mount $d3/vendor/lib/libamladecs.so$"
+	assert_file_contains "$d3/events.log" "^mount $d3/odm/lib/libHwAudio_dtshd.so$"
+	assert_file_contains "$d3/mod/module.prop" 'TrueHD/Atmos + DTS-HD MA lossless passthrough enabled'
+	printf '3\n' > "$d3/mode.state"
+	printf 'AUTO\n' > "$d3/hal_mode.state"
+	printf '1\n' > "$d3/toggle_needed"
+	out_act=$(env_run "$d3" sh "$d3/mod/action.sh")
+	printf '%s\n' "$out_act" > "$d3/act_prepatched.out"
+	assert_file_contains "$d3/act_prepatched.out" 'Recovered HAL Passthrough mode'
+	touch "$d3/mod/disable"
+
+	# Separate sandbox: incompatible HAL fails cleanly BEFORE Step 1 insmod (zero kernel/audio mutations)
+	d4=$(make_env)
+	python3 "$GEN_FIXTURES" hal "$d4/vendor/lib/hw/audio.primary.amlogic.so" --broken-p1
+	assert_cmd_fails run_apply_main "$d4" STABILITY_SOAK_SECS=0 AUDIO_RESTART_SETTLE_SECS=0
+	assert_file_contains "$d4/mod/module.prop" 'Inactive: audio HAL is not compatible with on-device patcher'
+	assert_file_not_contains "$d4/events.log" '^insmod '
+
+	# Separate sandbox: HAL output write error (EXIT_WRITE_ERR=5 -> stage_rc=2) & chcon staging failure
+	# fail BEFORE Step 1 without triggering unnecessary rollback/service restarts.
+	d5=$(make_env)
+	mkdir -p "$d5/ro_dir"
+	chmod 0555 "$d5/ro_dir"
+	rc=0
+	env_run "$d5" sh -c '. "$MODDIR/common/compat.sh"; patch_and_stage_elf patch-hal "$AUDIO_HAL" "$MOCK_DIR/ro_dir/out.so" 0644 u:object_r:vendor_file:s0' || rc=$?
+	chmod 0755 "$d5/ro_dir"
+	assert_eq "$rc" "2" "EXIT_WRITE_ERR (5) mapped to stage error 2"
+	assert_cmd_fails run_apply_main "$d5" MOCK_CHCON_FAIL=1 STABILITY_SOAK_SECS=0 AUDIO_RESTART_SETTLE_SECS=0
+	assert_file_contains "$d5/mod/module.prop" 'Inactive: could not stage or label the patched HAL'
+	assert_file_not_contains "$d5/events.log" '^insmod '
+	assert_file_not_contains "$d5/events.log" '^stop audioserver$'
+
+	# Separate sandbox: foreign/unpatched HAL already listed in /proc/1/mounts is validated and rejected
+	# (never short-circuited under compat_check 1) with zero kernel/audio mutations.
+	d6=$(make_env)
+	printf 'none %s ext4 rw 0 0\n' "$(readlink -f "$d6/vendor/lib/hw/audio.primary.amlogic.so")" >> "$d6/proc/1/mounts"
+	assert_cmd_fails run_apply_main "$d6" STABILITY_SOAK_SECS=0 AUDIO_RESTART_SETTLE_SECS=0
+	assert_file_contains "$d6/mod/module.prop" 'Inactive: mounted audio HAL is not patched'
+	assert_file_not_contains "$d6/events.log" '^insmod '
+	assert_not_exists "$d6/adb/onn_lossless/apply.pending"
 }
 
 test_apply_stability_soak_and_same_boot_prop_rollback() {
@@ -787,21 +913,21 @@ test_apply_stability_soak_and_same_boot_prop_rollback() {
 	assert_file_contains "$rb_log" '^digital_mode_set 1$'
 	assert_file_contains "$rb_log" "^cmd overlay disable --user 0 $OVERLAY_PKG$"
 
-	# Fresh sandbox: same-boot re-run failing in Step 2 restores previously flipped props from orig_props
+	# Fresh sandbox: same-boot re-run failing in Step 2 (bind mount error) restores props from orig_props
 	d2=$(make_env)
 	printf 'boot=%s\ntruehd=false\nforceddp=true\n' "$BOOT_ID" > "$d2/adb/onn_lossless/orig_props"
 	printf 'true\n' > "$d2/prop.truehd"
 	printf 'false\n' > "$d2/prop.forceddp"
-	printf 'corrupted' > "$d2/mod/hal/audio.primary.amlogic.patched.so"
-	assert_cmd_fails run_apply_main "$d2" STABILITY_SOAK_SECS=0 AUDIO_RESTART_SETTLE_SECS=0
-	assert_file_contains "$d2/mod/module.prop" 'Inactive: patched HAL checksum mismatch'
+	assert_cmd_fails run_apply_main "$d2" MOCK_FAIL_MOUNT_PAT="audio.primary.amlogic.so" STABILITY_SOAK_SECS=0 AUDIO_RESTART_SETTLE_SECS=0
+	assert_file_contains "$d2/mod/module.prop" 'Inactive: could not mount the patched HAL'
 	assert_file_contains "$d2/events.log" "^resetprop $TRUEHD_PROP false$"
 	assert_file_contains "$d2/events.log" "^resetprop $FORCEDDP_PROP true$"
 
-	# Fresh sandbox: chcon failure in Step 2 (first boot) rolls back WITHOUT touching props
+	# Fresh sandbox: Step 2 HAL bind-mount failure on first boot rolls back WITHOUT touching props
 	d3=$(make_env)
-	assert_cmd_fails run_apply_main "$d3" STABILITY_SOAK_SECS=0 AUDIO_RESTART_SETTLE_SECS=0 MOCK_CHCON_FAIL=1
-	assert_file_contains "$d3/mod/module.prop" 'Inactive: could not stage or label the patched HAL'
+	assert_cmd_fails run_apply_main "$d3" MOCK_FAIL_MOUNT_PAT="audio.primary.amlogic.so" STABILITY_SOAK_SECS=0 AUDIO_RESTART_SETTLE_SECS=0
+	assert_file_contains "$d3/mod/module.prop" 'Inactive: could not mount the patched HAL'
+	assert_file_contains "$d3/events.log" '^rmmod t9015rate$'
 	assert_file_not_contains "$d3/events.log" '^resetprop '
 }
 
@@ -857,17 +983,18 @@ test_apply_flock_concurrency_and_boot_scoped_pending() {
 test_service_fast_exit_ota_one_shot_restore_and_vercode_unlock() {
 	d=$(make_env)
 
-	# 1. Boot 1 after unsupported OTA: fast-exits, restores orig_mode=1 ONCE, and removes orig_mode
+	# 1. Boot 1 after incompatible vendor OTA: fast-exits, restores orig_mode=1 ONCE, and removes orig_mode
+	python3 "$GEN_FIXTURES" ko "$d/vendor/lib/modules/amlogic-snd-codec-t9015.ko" --empty-data
 	printf '1\n' > "$d/adb/onn_lossless/orig_mode"
 	printf '3\n' > "$d/mode.state"
 	printf 'onn/%s/14/OLD_FP|22\n' "$STOCK_DEVICE" > "$d/adb/onn_lossless/failed_fingerprint"
 	rm -f "$d/sys/module/amlogic_snd_codec_t9015/sections/.data"
 
 	t0=$(date +%s)
-	env_run "$d" MOCK_BAD_KO=1 BOOT_POLL_TIMEOUT=60 BOOT_SETTLE_SECS=60 DISABLE_WATCHER=1 sh "$d/mod/service.sh"
+	env_run "$d" BOOT_POLL_TIMEOUT=60 BOOT_SETTLE_SECS=60 DISABLE_WATCHER=1 sh "$d/mod/service.sh"
 	t1=$(date +%s)
 	[ $((t1 - t0)) -lt 10 ]
-	assert_file_contains "$d/mod/module.prop" 'Inactive: unsupported build'
+	assert_file_contains "$d/mod/module.prop" 'Inactive: T9015 codec driver layout is not compatible'
 	assert_file_contains "$d/events.log" "^cmd overlay disable --user 0 $OVERLAY_PKG$"
 	assert_file_contains "$d/events.log" '^digital_mode_set 1$'
 	assert_not_exists "$d/adb/onn_lossless/orig_mode"
@@ -875,7 +1002,7 @@ test_service_fast_exit_ota_one_shot_restore_and_vercode_unlock() {
 	# 2. Boot 2 after OTA: user manually switched to mode 0 (PCM) -> must NOT be overwritten!
 	printf '0\n' > "$d/mode.state"
 	: > "$d/events.log"
-	env_run "$d" MOCK_BAD_KO=1 BOOT_POLL_TIMEOUT=60 BOOT_SETTLE_SECS=60 DISABLE_WATCHER=1 sh "$d/mod/service.sh"
+	env_run "$d" BOOT_POLL_TIMEOUT=60 BOOT_SETTLE_SECS=60 DISABLE_WATCHER=1 sh "$d/mod/service.sh"
 	assert_eq "$(cat "$d/mode.state")" "0" "OTA Boot 2 preserved user audio mode"
 	assert_file_not_contains "$d/events.log" '^digital_mode_set '
 
@@ -996,7 +1123,11 @@ test_customize_conflict_and_upgrade_clears_lockout() {
 	rm -rf "$d/adb/modules_update/$UPSTREAM_MOD_ID"
 	printf 'onn/%s/14/TEST|22\n' "$STOCK_DEVICE" > "$d/adb/onn_lossless/failed_fingerprint"
 	touch "$d/adb/onn_lossless/apply.pending"
-	run_customize "$d"
+	# Simulate Android unzip extracting bin/elf_patcher as 0644 AND a private installer mount
+	# namespace (e.g. KSU/APatch modules_update.img) where PID 1 cannot see $MODPATH/bin/elf_patcher.
+	chmod 0644 "$d/mod/bin/elf_patcher"
+	run_customize "$d" MOCK_NSENTER_HIDE_MODPATH=1
+	assert_eq "$(stat -c '%a' "$d/mod/bin/elf_patcher")" "755" "customize.sh set elf_patcher to 0755"
 	assert_not_exists "$d/adb/onn_lossless/failed_fingerprint"
 	assert_not_exists "$d/adb/onn_lossless/apply.pending"
 }
@@ -1049,12 +1180,18 @@ test_action_root_mntns_user_mode_and_large_dumpsys() {
 	} >> "$d/proc/1/mounts"
 
 	# 1. User intentionally set mode=1 (Auto) -> action.sh must NOT force BYPASS!
+	#    Also pass _ONN_INSTALLER_MODE=1 in env with a broken caller-ns HAL vs valid PID-1-ns HAL
+	#    to prove standalone action.sh clears _ONN_INSTALLER_MODE and stays in PID 1 mntns.
+	cp "$d/vendor/lib/hw/audio.primary.amlogic.so" "$d/root_mntns/audio.primary.amlogic.so"
+	python3 "$GEN_FIXTURES" hal "$d/vendor/lib/hw/audio.primary.amlogic.so" --broken-p1
 	printf '1\n' > "$d/mode.state"
 	printf 'AUTO\n' > "$d/hal_mode.state"
-	out_user=$(env_run "$d" MOCK_ROOT_MNTNS_DIR="$d/root_mntns" sh "$d/mod/action.sh")
+	out_user=$(env_run "$d" _ONN_INSTALLER_MODE=1 MOCK_ROOT_MNTNS_DIR="$d/root_mntns" sh "$d/mod/action.sh")
 	printf '%s\n' "$out_user" > "$d/action_user.out"
+	assert_file_contains "$d/action_user.out" 'Firmware:[[:space:]]*supported'
 	assert_file_not_contains "$d/action_user.out" 'Recovered HAL Passthrough mode'
 	assert_eq "$(cat "$d/mode.state")" "1" "action.sh respected user Auto mode"
+	cp "$d/root_mntns/audio.primary.amlogic.so" "$d/vendor/lib/hw/audio.primary.amlogic.so"
 
 	# 2. Mode=3 (Passthrough) with HAL stuck in AUTO + >140 KiB dumpsys -> recovers BYPASS & avoids E2BIG!
 	printf '3\n' > "$d/mode.state"
@@ -1144,16 +1281,16 @@ test_pull_device_info_tool() {
 	assert_file_contains "$d/warn2.txt" 'WARN: could not read device mount table'
 }
 
-printf 'Running Milestone 2 shell script tests...\n'
+printf 'Running shell script integration tests...\n'
 run_test test_manager_tool_detection_and_security_guards
 run_test test_kptr_restrict_atomic_write_and_log_rotation
 run_test test_digital_mode_parcel_parsing
-run_test test_mounted_and_hal_variant_cache
+run_test test_mounted_and_compat_check_cache
 run_test test_ensure_bypass_1_to_3_toggle
 run_test test_dtshd_standalone_clean_state_and_partial_mount
 run_test test_dtshd_error_paths
 run_test test_validate_policy_self_closing_guard
-run_test test_apply_happy_path_us_hal_rerun_and_step1_lockout
+run_test test_apply_happy_path_ota_adapt_rerun_and_step1_lockout
 run_test test_apply_stability_soak_and_same_boot_prop_rollback
 run_test test_apply_flock_concurrency_and_boot_scoped_pending
 run_test test_service_fast_exit_ota_one_shot_restore_and_vercode_unlock
