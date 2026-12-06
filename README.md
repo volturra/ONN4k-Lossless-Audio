@@ -1,7 +1,7 @@
 # onn 4K Pro — Full Lossless Audio Passthrough
 
-### ⬇️ [Download onn-lossless-passthrough-v2.2.zip](https://github.com/kushmint/ONN4k-Lossless-Audio/releases/latest/download/onn-lossless-passthrough-v2.2.zip)
-Flash it in Magisk and reboot. [All releases](https://github.com/kushmint/ONN4k-Lossless-Audio/releases)
+### ⬇️ [Download onn-lossless-passthrough-v3.0.zip](https://github.com/volturra/ONN4k-Lossless-Audio/releases/latest/download/onn-lossless-passthrough-v3.0.zip)
+Flash it in Magisk and reboot. [All releases](https://github.com/volturra/ONN4k-Lossless-Audio/releases)
 
 ---
 
@@ -82,7 +82,7 @@ If you get it working on another firmware, open an issue.
 
 1. Root your onn 4K Pro with Magisk. Don't have root yet? Use the unlock and
    root script: [onn-4k-pro-2026-unlock-root](https://github.com/kushmint/onn-4k-pro-2026-unlock-root).
-2. Flash `onn-lossless-passthrough-v2.2.zip` in Magisk and reboot.
+2. Flash `onn-lossless-passthrough-v3.0.zip` in Magisk and reboot.
 3. About a minute after boot, the sound cuts out briefly as the module kicks in.
 4. Done.
 
