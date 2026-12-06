@@ -1,5 +1,5 @@
-# Does the actual work. service.sh sources this once the box has finished
-# booting, so nothing in here can get in the way of Android starting up.
+# Pure library for applying, verifying, and rolling back lossless audio passthrough.
+# Sourced by service.sh, which invokes apply_main once the box has finished booting.
 #
 # Roughly:
 #   1. load t9015rate.ko so the HDMI audio link can run at 192 kHz
@@ -7,99 +7,191 @@
 #   3. mount a copy of the audio policy with TrueHD and DTS_HD added
 #   4. mount a copy of aml_audio_config.json with hidden options turned on
 #   5. flip the TrueHD prop on and the "always DD+" prop off
-#   5b. DTS-HD MA over HDMI HBR: patched libamladecs.so + replacement DTS decoder (common/dtshd.sh)
+#   5b. DTS-HD MA lossless over HDMI HBR: patched libamladecs.so + replacement DTS decoder (common/dtshd.sh)
 #   6. restart audio so it all takes effect
 #   7. set the HAL to real Passthrough (BYPASS) mode so TrueHD/DTS-HD bitstreams go through raw
-#   8. turn on the "Audio output mode" row in Settings
-#
-# The user's surround sound setting (Auto / Manual / None) in the standard
-# Android settings controls which formats are advertised to apps. The HAL's
-# internal Passthrough mode is set silently — it only affects whether the HAL
-# sends bitstreams raw or re-encodes them. With Passthrough set, Auto mode
-# works as expected: formats the amp supports get detected and passed through.
+#   8. verify post-apply audio service PID stability before clearing the crash-guard flag
+#   9. turn on (or disable on APK mismatch) the "Audio output mode" row in Settings
 #
 # If anything goes wrong partway, everything done so far is put back.
 
-STATE=/data/adb/onn_lossless
-LOG=$STATE/apply.log
-PENDING=$STATE/apply.pending
+GEN_HAL=$STATE/audio.primary.amlogic.so
 GEN_POLICY=$STATE/audio_policy_configuration.xml
 GEN_AML_CONFIG=$STATE/aml_audio_config.json
 HELPER=$MODDIR/kernel/t9015rate.ko
+
+STABILITY_SOAK_SECS=$(cfg_val 10 "${STABILITY_SOAK_SECS:-}")
+AUDIO_RESTART_SETTLE_SECS=$(cfg_val 3 "${AUDIO_RESTART_SETTLE_SECS:-}")
+
 . "$MODDIR/common/dtshd.sh"
 
-mkdir -p "$STATE"
-[ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 65536 ] && {
-	tail -n 300 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+set_status() {
+	local clean text
+	clean=$(printf '%s' "$1" | tr '\r\n' '  ')
+	text=$(printf '%s\n' "$clean" | sed 's/[&|\\]/\\&/g')
+	atomic_write_mode_cmd "$MODDIR/module.prop" 0644 sed "s|^description=.*|description=$text|" "$MODDIR/module.prop" || true
+	log "status: $clean"
 }
 
-log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
+redact_kptrs() {
+	sed -E 's/(0x)?[fF]{4}[0-9a-fA-F]{12}/<redacted>/g'
+}
 
-set_status() {
-	local text
-	text=$(printf '%s' "$1" | sed 's/[&|\\]/\\&/g')
-	sed -i "s|^description=.*|description=$text|" "$MODDIR/module.prop"
-	log "status: $1"
+wait_svc_state() {
+	local svc="$1" want="$2" timeout="$3" i=0
+	while [ "$i" -lt "$timeout" ]; do
+		[ "$(getprop "init.svc.$svc" 2>/dev/null || true)" = "$want" ] && return 0
+		sleep 1
+		i=$((i + 1))
+	done
+	return 1
+}
+
+stop_svc() {
+	"$SYS_BIN/stop" "$1" 2>/dev/null || true
+	wait_svc_state "$1" stopped 5 || true
+}
+
+audio_services_running() {
+	[ "$(getprop init.svc.vendor.audio-hal 2>/dev/null || true)" = running ] &&
+		[ "$(getprop init.svc.audioserver 2>/dev/null || true)" = running ]
+}
+
+audio_stop() {
+	# Stop audioserver and wait for it to exit BEFORE stopping vendor.audio-hal.
+	stop_svc audioserver
+	stop_svc vendor.audio-hal
+}
+
+audio_start_and_wait() {
+	local elapsed=0 budget=30 hal_pid as_pid hal_pid2 as_pid2
+	# Start vendor.audio-hal and wait briefly for it to come up before audioserver.
+	"$SYS_BIN/start" vendor.audio-hal
+	wait_svc_state vendor.audio-hal running 10 || true
+	"$SYS_BIN/start" audioserver
+
+	while [ "$elapsed" -lt "$budget" ]; do
+		if audio_services_running && audio_flinger_ready; then
+			hal_pid=$(service_pid vendor.audio-hal || true)
+			as_pid=$(service_pid audioserver || true)
+			if [ "$AUDIO_RESTART_SETTLE_SECS" -gt 0 ]; then
+				sleep "$AUDIO_RESTART_SETTLE_SECS"
+				elapsed=$((elapsed + AUDIO_RESTART_SETTLE_SECS))
+			fi
+			hal_pid2=$(service_pid vendor.audio-hal || true)
+			as_pid2=$(service_pid audioserver || true)
+			if audio_services_running &&
+			   [ "$hal_pid" = "$hal_pid2" ] &&
+			   [ "$as_pid" = "$as_pid2" ]; then
+				LAST_HAL_PID="$hal_pid2"
+				LAST_AS_PID="$as_pid2"
+				if [ -z "$LAST_HAL_PID" ] || [ -z "$LAST_AS_PID" ]; then
+					log "WARN: could not resolve audio service PIDs (hal='${LAST_HAL_PID}' as='${LAST_AS_PID}')"
+				fi
+				return 0
+			fi
+		fi
+		sleep 1
+		elapsed=$((elapsed + 1))
+	done
+	return 1
 }
 
 audio_restart() {
-	/system/bin/stop vendor.audio-hal
-	/system/bin/stop audioserver
-	/system/bin/start vendor.audio-hal
-	/system/bin/start audioserver
-	local i=0
-	while [ $i -lt 30 ]; do
-		if [ "$(getprop init.svc.vendor.audio-hal)" = running ] &&
-		   [ "$(getprop init.svc.audioserver)" = running ] &&
-		   /system/bin/service check media.audio_flinger | grep -q ': found'; then
-			sleep 3
-			[ "$(getprop init.svc.audioserver)" = running ] && return 0
-		fi
-		sleep 1
-		i=$((i + 1))
-	done
-	return 1
+	audio_stop
+	audio_start_and_wait
+}
+
+droidaudio_start_and_wait() {
+	"$SYS_BIN/start" droidaudio
+	wait_for_droidaudio 20 1
 }
 
 droidaudio_restart() {
-	/system/bin/stop droidaudio
-	/system/bin/start droidaudio
-	local i=0
-	while [ $i -lt 20 ]; do
-		[ -n "$(digital_mode_get)" ] && return 0
-		sleep 1
-		i=$((i + 1))
-	done
+	stop_svc droidaudio
+	droidaudio_start_and_wait
+}
+
+load_orig_props_for_boot() {
+	local cur_boot saved_boot
+	[ -f "$ORIG_PROPS_FILE" ] || return 1
+	cur_boot=$(current_boot_id)
+	saved_boot=$(sed -n 's/^boot=//p' "$ORIG_PROPS_FILE" 2>/dev/null | head -n 1)
+	if [ -n "$cur_boot" ] && [ "$saved_boot" = "$cur_boot" ]; then
+		OLD_TRUEHD=$(sed -n 's/^truehd=//p' "$ORIG_PROPS_FILE" 2>/dev/null | head -n 1)
+		OLD_FORCEDDP=$(sed -n 's/^forceddp=//p' "$ORIG_PROPS_FILE" 2>/dev/null | head -n 1)
+		return 0
+	fi
 	return 1
 }
 
-mounted() { grep -q " $(readlink -f "$1") " /proc/1/mounts; }
-bind() { $BB nsenter -t 1 -m -- /system/bin/mount --bind "$1" "$2"; }
-unbind() { mounted "$1" && $BB nsenter -t 1 -m -- /system/bin/umount "$1"; }
-
-overlay_set() { /system/bin/cmd overlay "$1" --user 0 "$OVERLAY_PKG" >/dev/null 2>&1; }
-
-rollback() {
-	log "rolling back"
-	unbind "$DTS_LIB"
-	unbind "$AMLADECS"
-	unbind "$AML_CONFIG"
-	unbind "$POLICY"
-	unbind "$AUDIO_HAL"
-	resetprop --delete "$TRUEHD_PROP" 2>/dev/null
-	[ -n "$OLD_FORCEDDP" ] && resetprop "$FORCEDDP_PROP" "$OLD_FORCEDDP"
-	grep -q '^t9015rate ' /proc/modules && /system/bin/rmmod t9015rate
-	audio_restart || log "audio services did not restart after rollback"
-	droidaudio_restart || log "vendor audio service did not restart after rollback"
-	overlay_set disable
+# Capture stock prop values once per boot so re-running apply_main does not clobber them.
+capture_orig_props() {
+	local cur_boot
+	if load_orig_props_for_boot; then
+		return 0
+	fi
+	cur_boot=$(current_boot_id)
+	OLD_TRUEHD=$(getprop "$TRUEHD_PROP" 2>/dev/null || true)
+	OLD_FORCEDDP=$(getprop "$FORCEDDP_PROP" 2>/dev/null || true)
+	atomic_write_cmd "$ORIG_PROPS_FILE" printf 'boot=%s\ntruehd=%s\nforceddp=%s\n' \
+		"$cur_boot" "$OLD_TRUEHD" "$OLD_FORCEDDP" || true
 }
 
+restore_prop_value() {
+	local prop="$1" val="$2"
+	if [ -n "$val" ]; then
+		"$RESETPROP" "$prop" "$val" 2>/dev/null || true
+	else
+		"$RESETPROP" --delete "$prop" 2>/dev/null || true
+	fi
+}
+
+rollback() {
+	local target
+	log "rolling back"
+	# Stop audio services FIRST so mmap'd vendor .so/config bind mounts are not EBUSY during umount.
+	audio_stop
+	stop_svc droidaudio
+
+	for target in "$DTS_LIB" "$AMLADECS" "$AML_CONFIG" "$POLICY" "$AUDIO_HAL"; do
+		unbind "$target" || log "WARN: could not unbind $target"
+	done
+
+	if [ -n "$RESETPROP" ] && [ -x "$RESETPROP" ] &&
+	   { [ "${PROPS_MODIFIED:-0}" = 1 ] || load_orig_props_for_boot; }; then
+		restore_prop_value "$TRUEHD_PROP" "${OLD_TRUEHD:-}"
+		restore_prop_value "$FORCEDDP_PROP" "${OLD_FORCEDDP:-}"
+	fi
+	if t9015_helper_loaded; then
+		"$SYS_BIN/rmmod" t9015rate 2>/dev/null || log "WARN: could not unload t9015rate"
+	fi
+	audio_start_and_wait || log "audio services did not restart after rollback"
+	droidaudio_start_and_wait || log "vendor audio service did not restart after rollback"
+	if restore_orig_mode; then
+		rm -f "$ORIG_MODE_FILE"
+	fi
+	overlay_set disable || true
+}
+
+# action: "" (disable overlay only), "lockout" (disable overlay + record failed_fingerprint),
+#         "rollback" (full rollback + record failed_fingerprint).
 fail() {
-	log "FAILED: $1"
-	[ "$2" = rollback ] && rollback
+	local reason="$1" action="${2:-}"
+	log "FAILED: $reason"
+	if [ "$action" = rollback ]; then
+		rollback
+	else
+		overlay_set disable || true
+	fi
+	if [ "$action" = rollback ] || [ "$action" = lockout ]; then
+		if [ -n "${BUILD_FP:-}" ]; then
+			atomic_write_cmd "$FAILED_FP_FILE" failed_fp_key "$BUILD_FP" || true
+		fi
+	fi
 	rm -f "$PENDING"
-	set_status "Inactive: $1. Nothing is changed. Log: $LOG"
-	exit 0
+	set_status "Inactive: $reason. Nothing is changed. Log: $LOG"
+	return 1
 }
 
 # Inject DTS_HD into the audio policy:
@@ -109,9 +201,38 @@ fail() {
 #   3. Add DOLBY_TRUEHD and DTS_HD to the <surroundSound> format list
 #   4. Add DTS and DTS_HD profiles to the HDMI Out device port so
 #      AudioDeviceInfo.getEncodings() exposes them to apps
-DTS_HD_PROFILE='<profile name="dtshd raw" format="AUDIO_FORMAT_DTS_HD" samplingRates="44100 48000 88200 96000 192000" channelMasks="AUDIO_CHANNEL_OUT_MONO AUDIO_CHANNEL_OUT_STEREO AUDIO_CHANNEL_OUT_5POINT1 AUDIO_CHANNEL_OUT_7POINT1" />'
+DTS_HD_ATTRS='samplingRates="44100 48000 88200 96000 192000" channelMasks="AUDIO_CHANNEL_OUT_MONO AUDIO_CHANNEL_OUT_STEREO AUDIO_CHANNEL_OUT_5POINT1 AUDIO_CHANNEL_OUT_7POINT1"'
+DTS_HD_PROFILE="<profile name=\"dtshd raw\" format=\"AUDIO_FORMAT_DTS_HD\" $DTS_HD_ATTRS />"
+
+validate_policy() {
+	cat_effective "$1" | run_awk '
+		/<surroundSound>/ { in_ss = 1 }
+		in_ss && /AUDIO_FORMAT_DOLBY_TRUEHD/ { ss_thd = 1 }
+		in_ss && /AUDIO_FORMAT_DTS_HD/ { ss_dts = 1 }
+		in_ss && /<\/surroundSound>/ { in_ss = 0 }
+
+		/name="compress offload"/ && !/\/>/ { in_co = 1 }
+		in_co && /AUDIO_FORMAT_DTS_HD/ { co_ok = 1 }
+		in_co && (/<\/mixPort>/ || /<\/mixPorts>/) { in_co = 0 }
+
+		/name="ms12 direct"/ && !/\/>/ { in_ms = 1 }
+		in_ms && /AUDIO_FORMAT_DTS_HD/ { ms_ok = 1 }
+		in_ms && (/<\/mixPort>/ || /<\/mixPorts>/) { in_ms = 0 }
+
+		/tagName="HDMI Out"/ && /role="sink"/ && !/\/>/ { in_hdmi = 1 }
+		in_hdmi && /AUDIO_FORMAT_DTS_HD/ { hdmi_ok = 1 }
+		in_hdmi && (/<\/devicePort>/ || /<\/devicePorts>/) { in_hdmi = 0 }
+
+		/<\/audioPolicyConfiguration>/ { has_end = 1 }
+
+		END { exit !(ss_thd && ss_dts && co_ok && ms_ok && hdmi_ok && has_end) }
+	' 2>/dev/null
+}
+
 make_policy() {
-	awk -v dtshd_profile="$DTS_HD_PROFILE" '
+	local tmp="$GEN_POLICY.tmp.$$"
+	rm -f "$tmp"
+	run_awk -v dtshd_profile="$DTS_HD_PROFILE" -v dtshd_attrs="$DTS_HD_ATTRS" '
 		# Insert DTS_HD profile into compress offload and ms12 direct mixPorts
 		/name="compress offload"/ || /name="ms12 direct"/ { in_mix = 1; has_dtshd_mix = 0 }
 		in_mix && /AUDIO_FORMAT_DTS_HD/ { has_dtshd_mix = 1 }
@@ -124,13 +245,13 @@ make_policy() {
 			in_mix = 0
 		}
 		# Expand bare HDMI Out device port to include DTS and DTS_HD profiles
-		/tagName="HDMI Out".*role="sink"/ && /\/>/ {
+		/tagName="HDMI Out"/ && /role="sink"/ && /\/>/ {
 			match($0, /^[ \t]*/)
 			indent = substr($0, 1, RLENGTH)
 			sub(/\/>/, ">", $0)
 			print
 			print indent "    <profile name=\"\" format=\"AUDIO_FORMAT_DTS\" samplingRates=\"32000 44100 48000\" channelMasks=\"AUDIO_CHANNEL_OUT_MONO AUDIO_CHANNEL_OUT_STEREO AUDIO_CHANNEL_OUT_5POINT1 AUDIO_CHANNEL_OUT_7POINT1\" />"
-			print indent "    <profile name=\"\" format=\"AUDIO_FORMAT_DTS_HD\" samplingRates=\"44100 48000 88200 96000 192000\" channelMasks=\"AUDIO_CHANNEL_OUT_MONO AUDIO_CHANNEL_OUT_STEREO AUDIO_CHANNEL_OUT_5POINT1 AUDIO_CHANNEL_OUT_7POINT1\" />"
+			print indent "    <profile name=\"\" format=\"AUDIO_FORMAT_DTS_HD\" " dtshd_attrs " />"
 			print indent "</devicePort>"
 			next
 		}
@@ -147,18 +268,15 @@ make_policy() {
 		in_ss && /AUDIO_FORMAT_DTS_HD/ { has_dtshd = 1 }
 		{ print }
 		/<\/surroundSound>/ { in_ss = 0 }
-	' "$POLICY" > "$GEN_POLICY" || return 1
-	surround_has_truehd "$GEN_POLICY" || return 1
-	surround_has_dtshd "$GEN_POLICY" || return 1
-	grep -q 'AUDIO_FORMAT_DTS_HD.*compress offload\|compress offload.*AUDIO_FORMAT_DTS_HD' "$GEN_POLICY" 2>/dev/null || \
-		grep -q 'dtshd raw' "$GEN_POLICY" || return 1
-	tail -n 3 "$GEN_POLICY" | grep -q '</audioPolicyConfiguration>' || return 1
-	chmod 0644 "$GEN_POLICY"
-	chcon u:object_r:vendor_configs_file:s0 "$GEN_POLICY"
+	' "$POLICY" > "$tmp" || { rm -f "$tmp"; return 1; }
+	validate_policy "$tmp" || { rm -f "$tmp"; return 1; }
+	finalize_staged_file "$tmp" "$GEN_POLICY" 0644 u:object_r:vendor_configs_file:s0
 }
 
 make_aml_config() {
-	cat > "$GEN_AML_CONFIG" <<-'EOF'
+	local tmp="$GEN_AML_CONFIG.tmp.$$"
+	rm -f "$tmp"
+	cat > "$tmp" <<-'EOF' || { rm -f "$tmp"; return 1; }
 	{
 	    "HDMITX_Src_Select": 4,
 	    "HDMITX_Multi_CH_Src_Select": 3,
@@ -168,105 +286,250 @@ make_aml_config() {
 	    "Dts_DRC_Audio_Config": 1
 	}
 	EOF
-	chmod 0644 "$GEN_AML_CONFIG"
-	chcon u:object_r:vendor_configs_file:s0 "$GEN_AML_CONFIG"
+	finalize_staged_file "$tmp" "$GEN_AML_CONFIG" 0644 u:object_r:vendor_configs_file:s0
 }
 
-log "---- boot $(getprop ro.boot.bootreason) uptime $(cut -d' ' -f1 /proc/uptime)s"
+verify_post_apply_stability() {
+	local elapsed=0 cur_hal cur_as
+	while [ "$elapsed" -lt "$STABILITY_SOAK_SECS" ]; do
+		sleep 2
+		elapsed=$((elapsed + 2))
+		audio_services_running || return 1
+		cur_hal=$(service_pid vendor.audio-hal || true)
+		cur_as=$(service_pid audioserver || true)
+		if [ -n "${LAST_HAL_PID:-}" ] && [ "$cur_hal" != "$LAST_HAL_PID" ]; then
+			log "stability check failed: vendor.audio-hal PID changed ($LAST_HAL_PID -> $cur_hal)"
+			return 1
+		fi
+		if [ -n "${LAST_AS_PID:-}" ] && [ "$cur_as" != "$LAST_AS_PID" ]; then
+			log "stability check failed: audioserver PID changed ($LAST_AS_PID -> $cur_as)"
+			return 1
+		fi
+	done
+	return 0
+}
 
-if [ -f "$PENDING" ]; then
-	rm -f "$PENDING"
-	overlay_set disable
-	touch "$MODDIR/disable"
-	set_status "Disabled itself: the box rebooted while passthrough was being applied. Re-enable in Magisk to try again. Log: $LOG"
-	exit 0
-fi
-
-if ! compat_check || ! compat_runtime; then
-	overlay_set disable
-	fail "$COMPAT_REASON"
-fi
-command -v resetprop >/dev/null || fail "resetprop not found"
-
-touch "$PENDING"
-sync
-
-# 1. Kernel helper for 192 kHz HDMI audio (needed for TrueHD)
-if ! grep -q '^t9015rate ' /proc/modules; then
-	base=$(t9015_data_base)
-	case "$base" in
-	0x0000000000000000 | 0x0 | "") fail "could not read the codec driver's address" ;;
-	esac
-	if ! /system/bin/insmod "$HELPER" data_base="$base" 2>> "$LOG"; then
-		dmesg | grep t9015rate | tail -n 3 >> "$LOG"
-		fail "kernel helper refused to load"
+# One-shot restore of the user's pre-module DroidAudio mode on crash-disable or OTA mismatch.
+# Deletes $ORIG_MODE_FILE once restored so subsequent boots never clobber later user changes.
+restore_orig_mode_once() {
+	if [ -f "$ORIG_MODE_FILE" ]; then
+		wait_for_droidaudio 30 1 || true
+		if restore_orig_mode; then
+			rm -f "$ORIG_MODE_FILE"
+		fi
 	fi
-	log "kernel helper loaded (data_base=$base)"
-fi
+}
 
-# 2. Patched HAL with DTS-HD support
-case "$(hal_variant)" in
-ca) PATCHED_HAL="$MODDIR/hal/audio.primary.amlogic.patched.so" ;;
-us) PATCHED_HAL="$MODDIR/hal/audio.primary.amlogic.patched.us.so" ;;
-*) fail "audio HAL is not a build this module has patched" ;;
-esac
-if [ ! -f "$PATCHED_HAL" ]; then
-	fail "patched HAL binary not found"
-fi
-log "HAL variant: $(hal_variant)"
-cp "$PATCHED_HAL" "$STATE/audio.primary.amlogic.so"
-chmod 0644 "$STATE/audio.primary.amlogic.so"
-chcon u:object_r:vendor_file:s0 "$STATE/audio.primary.amlogic.so"
-bind "$STATE/audio.primary.amlogic.so" "$AUDIO_HAL" || fail "could not mount the patched HAL" rollback
-log "patched HAL mounted"
+# Single source of truth for preflight fast-exit conditions (used by service.sh to skip the 60s
+# audio readiness poll when _apply_main_locked will exit immediately).
+preflight_should_fast_exit() {
+	if pending_is_cross_boot || is_fp_locked_out || upstream_conflict_active 0 || ! compat_check; then
+		return 0
+	fi
+	if [ -z "$RESETPROP" ] || [ ! -x "$RESETPROP" ]; then
+		return 0
+	fi
+	return 1
+}
 
-# 3. Audio policy with TrueHD and DTS_HD in surround formats
-if ! surround_has_truehd "$POLICY" || ! surround_has_dtshd "$POLICY"; then
-	make_policy || fail "could not build the edited audio policy" rollback
-	bind "$GEN_POLICY" "$POLICY" || fail "could not mount the edited audio policy" rollback
-	log "audio policy mounted"
-fi
+_apply_main_locked() {
+	local cur_boot base expected_sha actual_sha mode insmod_err PATCHED_HAL
+	ensure_state_dir
+	BUILD_FP=$(getprop ro.build.fingerprint 2>/dev/null || true)
+	OLD_TRUEHD=""
+	OLD_FORCEDDP=""
+	PROPS_MODIFIED=0
+	LAST_HAL_PID=""
+	LAST_AS_PID=""
+	DTSHD_MOUNTED=0
+	BYPASS_OK=0
 
-# 4. HAL config with hidden options enabled
-if ! grep -q Passthrough_Audio_Config "$AML_CONFIG"; then
-	make_aml_config || fail "could not write the audio HAL config" rollback
-	bind "$GEN_AML_CONFIG" "$AML_CONFIG" || fail "could not mount the audio HAL config" rollback
-	log "audio HAL config mounted"
-fi
+	log "---- boot $(getprop ro.boot.bootreason 2>/dev/null || true) uptime $(cut -d' ' -f1 "$PROC_ROOT/uptime" 2>/dev/null || echo 0)s fp=$BUILD_FP"
 
-# 5. Props for TrueHD (memory only, gone on reboot)
-OLD_FORCEDDP=$(getprop "$FORCEDDP_PROP")
-resetprop "$TRUEHD_PROP" true
-resetprop "$FORCEDDP_PROP" false
-log "props set ($FORCEDDP_PROP was '$OLD_FORCEDDP')"
+	cur_boot=$(current_boot_id)
+	if [ -f "$PENDING" ]; then
+		if pending_is_cross_boot; then
+			rm -f "$PENDING"
+			stop_watcher
+			overlay_set disable || true
+			touch "$MODDIR/disable"
+			restore_orig_mode_once
+			set_status "Disabled itself: the box rebooted while passthrough was being applied. Re-enable in Magisk and reboot to try again. Log: $LOG"
+			return 1
+		fi
+		rm -f "$PENDING"
+		log "WARN: stale same-boot apply.pending found; continuing"
+	fi
 
-# 5b. DTS-HD MA lossless (HBR). Non-fatal: if the wrapper is not the expected build this is
-#     skipped and DTS Core passthrough keeps working with the stock libraries.
-apply_dtshd || log "DTS-HD MA lossless not enabled (see above); DTS Core only"
+	if is_fp_locked_out "$BUILD_FP"; then
+		stop_watcher
+		fail "previous apply failed on this firmware ($BUILD_FP); tap Action in Magisk to retry"
+		return 1
+	fi
 
-# 6. Restart audio services so they pick up the new HAL and policy
-audio_restart || fail "audio services did not come back" rollback
-droidaudio_restart || fail "vendor audio service did not come back" rollback
-log "audio services restarted"
+	if upstream_conflict_active 0; then
+		stop_watcher
+		fail "conflicting module $UPSTREAM_MOD_ID is active; disable or remove it in Magisk"
+		return 1
+	fi
 
-# 7. Put the HAL in real Passthrough mode (DroidAudio 3 -> HAL BYPASS=6). The MS12 TrueHD bypass and
-#    DTS-HD paths all key off BYPASS; in Auto the HAL decodes TrueHD to PCM in MS12 and re-wraps it as
-#    MAT 2.0 (PCM). Verified on the Canadian box: TrueHD and DTS-HD MA both bitstream correctly in
-#    Passthrough with the patched HAL (patches 1+2 only).
-mode=$(digital_mode_get)
-digital_mode_set 3 || log "WARN: could not set DroidAudio to Passthrough"
-log "DroidAudio mode set (was: $(mode_name "$mode"), now: $(mode_name "$(digital_mode_get)"))"
-log "HAL reports: $(hal_mode)"
+	if ! compat_check; then
+		stop_watcher
+		restore_orig_mode_once
+		fail "$COMPAT_REASON"
+		return 1
+	fi
 
-rm -f "$PENDING"
+	if [ -z "$RESETPROP" ] || [ ! -x "$RESETPROP" ]; then
+		stop_watcher
+		fail "resetprop not found"
+		return 1
+	fi
 
-# 8. Settings row
-if settings_overlay_compatible && overlay_set enable; then
-	log "Settings row enabled"
-fi
+	if ! compat_runtime; then
+		# Do not kill an active watcher if a manual re-run hits a transient runtime readiness check.
+		if mounted "$AUDIO_HAL"; then
+			log "WARN: runtime readiness check failed while already mounted ($COMPAT_REASON)"
+			return 1
+		fi
+		fail "$COMPAT_REASON"
+		return 1
+	fi
 
-if [ "$DTSHD_MOUNTED" = 1 ]; then
-	set_status "Active. TrueHD/Atmos + DTS-HD MA lossless passthrough enabled. Use surround sound settings (Auto/Manual) as normal. Log: $LOG"
-else
-	set_status "Active. TrueHD/Atmos lossless + DTS Core passthrough (DTS-HD MA not available on this build). Log: $LOG"
-fi
+	# Preflight passed: stop any previous watcher before mutating mounts/audio services.
+	stop_watcher
+
+	atomic_write_text "$PENDING" "${cur_boot:-unknown}" || touch "$PENDING"
+	sync
+
+	# 1. Kernel helper for 192 kHz HDMI audio (needed for TrueHD)
+	if ! t9015_helper_loaded; then
+		base=$(t9015_data_base)
+		is_nonzero_hex_addr "$base" || { fail "could not read the codec driver's address" lockout; return 1; }
+		if ! insmod_err=$("$SYS_BIN/insmod" "$HELPER" data_base="$base" 2>&1); then
+			if [ -n "$insmod_err" ]; then
+				printf '%s\n' "$insmod_err" | redact_kptrs >> "$LOG"
+			fi
+			dmesg 2>/dev/null | grep t9015rate | tail -n 3 | redact_kptrs >> "$LOG" || true
+			fail "kernel helper refused to load" lockout
+			return 1
+		fi
+		log "kernel helper loaded"
+	fi
+
+	# 2. Patched HAL with DTS-HD support
+	resolve_hal_variant || { fail "audio HAL is not a build this module has patched" rollback; return 1; }
+	if mounted "$AUDIO_HAL"; then
+		log "patched HAL already mounted (variant=$HAL_VARIANT)"
+	else
+		case "$HAL_VARIANT" in
+		ca)
+			PATCHED_HAL="$MODDIR/hal/audio.primary.amlogic.patched.so"
+			expected_sha="$HAL_PATCHED_CA"
+			;;
+		us)
+			PATCHED_HAL="$MODDIR/hal/audio.primary.amlogic.patched.us.so"
+			expected_sha="$HAL_PATCHED_US"
+			;;
+		*) fail "audio HAL is not a build this module has patched" rollback; return 1 ;;
+		esac
+		[ -f "$PATCHED_HAL" ] || { fail "patched HAL binary not found" rollback; return 1; }
+		actual_sha=$(file_sha256 "$PATCHED_HAL")
+		[ "$actual_sha" = "$expected_sha" ] || { fail "patched HAL checksum mismatch" rollback; return 1; }
+		log "HAL variant: $HAL_VARIANT"
+		stage_file "$PATCHED_HAL" "$GEN_HAL" 0644 u:object_r:vendor_file:s0 || {
+			fail "could not stage or label the patched HAL" rollback
+			return 1
+		}
+		bind "$GEN_HAL" "$AUDIO_HAL" || { fail "could not mount the patched HAL" rollback; return 1; }
+		log "patched HAL mounted"
+	fi
+
+	# 3. Audio policy with TrueHD and DTS_HD in surround formats, mixPorts, and HDMI Out
+	if ! mounted "$POLICY" && ! validate_policy "$POLICY"; then
+		make_policy || { fail "could not build the edited audio policy" rollback; return 1; }
+		bind "$GEN_POLICY" "$POLICY" || { fail "could not mount the edited audio policy" rollback; return 1; }
+		log "audio policy mounted"
+	fi
+
+	# 4. HAL config with hidden options enabled
+	if ! mounted "$AML_CONFIG" && ! aml_config_has_passthrough "$AML_CONFIG"; then
+		make_aml_config || { fail "could not write the audio HAL config" rollback; return 1; }
+		bind "$GEN_AML_CONFIG" "$AML_CONFIG" || { fail "could not mount the audio HAL config" rollback; return 1; }
+		log "audio HAL config mounted"
+	fi
+
+	# 5. Props for TrueHD (memory only, gone on reboot)
+	capture_orig_props
+	PROPS_MODIFIED=1
+	"$RESETPROP" "$TRUEHD_PROP" true || { fail "could not set $TRUEHD_PROP" rollback; return 1; }
+	"$RESETPROP" "$FORCEDDP_PROP" false || { fail "could not set $FORCEDDP_PROP" rollback; return 1; }
+	log "props set ($TRUEHD_PROP was '$OLD_TRUEHD', $FORCEDDP_PROP was '$OLD_FORCEDDP')"
+
+	# 5b. DTS-HD MA lossless (HBR). Non-fatal: if the wrapper is not the expected build this is
+	#     skipped and DTS Core passthrough keeps working with the stock libraries.
+	apply_dtshd || log "DTS-HD MA lossless not enabled (see above); DTS Core only"
+
+	# 6. Restart audio services so they pick up the new HAL and policy
+	audio_restart || { fail "audio services did not come back" rollback; return 1; }
+	droidaudio_restart || { fail "vendor audio service did not come back" rollback; return 1; }
+	log "audio services restarted (hal_pid=${LAST_HAL_PID:-?} as_pid=${LAST_AS_PID:-?})"
+
+	# 7. Record the user's original DroidAudio mode once (right before mutating it), then set BYPASS.
+	mode=$(digital_mode_get 2>/dev/null || true)
+	if [ ! -f "$ORIG_MODE_FILE" ] && is_valid_mode "$mode"; then
+		atomic_write_text "$ORIG_MODE_FILE" "$mode" || true
+	fi
+	if ensure_bypass_mode; then
+		BYPASS_OK=1
+		log "DroidAudio mode set (was: $(mode_name "$mode"), now: $(mode_name "$(digital_mode_get 2>/dev/null || true)"), HAL: BYPASS)"
+	else
+		BYPASS_OK=0
+		log "WARN: HAL did not enter BYPASS after 1->3 toggle (mode=$(mode_name "$(digital_mode_get 2>/dev/null || true)"), HAL=$(hal_mode)); watcher will retry"
+	fi
+
+	# 8. Hold crash-guard flag across a short stability soak so delayed audio-HAL crash loops roll back.
+	if ! verify_post_apply_stability; then
+		fail "audio services crashed shortly after apply" rollback
+		return 1
+	fi
+
+	rm -f "$PENDING" "$FAILED_FP_FILE"
+
+	# 9. Settings row (explicitly disable overlay if an OTA changed TvSettingsTwoPanel.apk)
+	if settings_overlay_compatible; then
+		if overlay_set enable; then
+			log "Settings row enabled"
+		fi
+	else
+		overlay_set disable || true
+		log "Settings overlay disabled (TvSettings APK mismatch)"
+	fi
+
+	if [ "$DTSHD_MOUNTED" = 1 ]; then
+		set_status "Active. TrueHD/Atmos + DTS-HD MA lossless passthrough enabled. Use surround sound settings (Auto/Manual) as normal. Log: $LOG"
+	else
+		set_status "Active. TrueHD/Atmos lossless + DTS Core passthrough (DTS-HD MA not available on this build). Log: $LOG"
+	fi
+	return 0
+}
+
+apply_main() {
+	local rc owned_lock=0
+	if [ "${_APPLY_LOCK_HELD:-0}" != "1" ]; then
+		if ! acquire_apply_lock; then
+			log "apply already in progress on this boot; skipping concurrent run"
+			return 1
+		fi
+		owned_lock=1
+	fi
+	if _apply_main_locked; then
+		rc=0
+	else
+		rc=$?
+	fi
+	if [ "$owned_lock" = "1" ]; then
+		release_apply_lock
+	fi
+	return "$rc"
+}
